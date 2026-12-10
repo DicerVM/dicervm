@@ -1,0 +1,16 @@
+[Unit]
+Description=Write /etc/resolv.conf from kernel ip= autoconfiguration
+Documentation=https://github.com/DicerVM/dicervm
+DefaultDependencies=no
+After=local-fs.target
+Before=network.target nss-lookup.target dicer-agent.service shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/proc/net/pnp
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/dicer/resolv-from-pnp
+
+[Install]
+WantedBy=sysinit.target

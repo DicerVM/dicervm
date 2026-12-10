@@ -1,0 +1,9 @@
+# Context for this Dockerfile is the repository root. Send only what the
+# build needs (the workspace sources and the rootfs overlay), and never the
+# multi-gigabyte target/ directory.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!images/dicer-systemd/rootfs
+**/target

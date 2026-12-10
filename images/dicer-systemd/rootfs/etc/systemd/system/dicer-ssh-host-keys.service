@@ -1,0 +1,19 @@
+[Unit]
+Description=Generate per-VM SSH host keys
+Documentation=https://github.com/DicerVM/dicervm
+# No default dependencies: ssh.socket is part of sockets.target, which
+# basic.target (a default dependency) is ordered after.
+DefaultDependencies=no
+After=local-fs.target
+Before=ssh.socket ssh.service sockets.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Creates only the key types that are missing, so this is a no-op after the
+# first boot.
+ExecStart=/usr/bin/ssh-keygen -A
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,116 @@
+name: images
+
+# Builds the guest images DicerVM boots:
+#   ghcr.io/<owner>/dicer-kernel:6.1-<arch>           kernel (/boot/vmlinux)
+#   ghcr.io/<owner>/dicer-systemd:6.1-<arch>-latest   rootfs + kernel + agent
+# Pushes on main (and manual runs); pull requests only build.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - images/**
+      - crates/dicer-agent/**
+      - crates/dicer-types/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/images.yml
+  pull_request:
+    paths:
+      - images/**
+      - crates/dicer-agent/**
+      - crates/dicer-types/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/images.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    # arm64 images are best-effort for now.
+    continue-on-error: ${{ matrix.arch == 'aarch64' }}
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Image names
+        id: meta
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          kver="$(sed -n 's/^ARG KERNEL_VERSION=//p' images/kernel/Dockerfile)"
+          series="${kver%.*}"
+          short_sha="${GITHUB_SHA::7}"
+          {
+            echo "kernel_tags<<EOF"
+            echo "ghcr.io/${owner}/dicer-kernel:${series}-${{ matrix.arch }}"
+            echo "ghcr.io/${owner}/dicer-kernel:${kver}-${{ matrix.arch }}"
+            echo "EOF"
+            echo "rootfs_tags<<EOF"
+            echo "ghcr.io/${owner}/dicer-systemd:${series}-${{ matrix.arch }}-latest"
+            echo "ghcr.io/${owner}/dicer-systemd:${series}-${{ matrix.arch }}-${short_sha}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The kernel is exported to a directory first so the rootfs build can
+      # use it as a named build context, without needing it in a registry
+      # (pull requests never push).
+      - name: Build kernel
+        uses: docker/build-push-action@v6
+        with:
+          context: images/kernel
+          platforms: ${{ matrix.platform }}
+          outputs: type=local,dest=${{ runner.temp }}/kernel
+          cache-from: type=gha,scope=kernel-${{ matrix.arch }}
+          cache-to: type=gha,scope=kernel-${{ matrix.arch }},mode=max
+
+      - name: Push kernel image
+        uses: docker/build-push-action@v6
+        with:
+          context: images/kernel
+          platforms: ${{ matrix.platform }}
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.kernel_tags }}
+          cache-from: type=gha,scope=kernel-${{ matrix.arch }}
+
+      - name: Build rootfs image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: images/dicer-systemd/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-contexts: kernel=${{ runner.temp }}/kernel
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.meta.outputs.rootfs_tags }}
+          cache-from: type=gha,scope=rootfs-${{ matrix.arch }}
+          cache-to: type=gha,scope=rootfs-${{ matrix.arch }},mode=max

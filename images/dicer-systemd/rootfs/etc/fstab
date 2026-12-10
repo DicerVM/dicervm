@@ -1,0 +1,5 @@
+# <file system> <mount point> <type> <options> <dump> <pass>
+# The root disk is attached by Firecracker as the first virtio-blk drive and
+# mounted read-write by the kernel (root=/dev/vda rw); this entry only lets
+# systemd-remount-fs apply the options below.
+/dev/vda  /  ext4  defaults,noatime  0  0

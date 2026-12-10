@@ -1,0 +1,22 @@
+#!/bin/sh
+# Copy DNS settings handed to the kernel via ip=...:<dns0>:<dns1> into
+# /etc/resolv.conf. The kernel publishes them in /proc/net/pnp, which is
+# already in resolv.conf syntax.
+#
+# Leaves /etc/resolv.conf alone if:
+#   - no nameserver was passed on the kernel command line, or
+#   - /etc/resolv.conf is a symlink (systemd-resolved or similar owns it).
+# dicer-agent may overwrite the file later with settings from the host.
+set -eu
+
+[ -r /proc/net/pnp ] || exit 0
+grep -q '^nameserver' /proc/net/pnp || exit 0
+[ -L /etc/resolv.conf ] && exit 0
+
+tmp=/etc/.resolv.conf.dicer
+{
+	echo "# Generated at boot by dicer-resolv.service from the kernel ip= argument."
+	grep -E '^(nameserver|domain|search)[[:space:]]' /proc/net/pnp
+} >"$tmp"
+chmod 0644 "$tmp"
+mv -f "$tmp" /etc/resolv.conf

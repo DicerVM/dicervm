@@ -1,0 +1,25 @@
+[Unit]
+Description=DicerVM guest agent (vsock port 1024)
+Documentation=https://github.com/DicerVM/dicervm
+# Start as early as possible: the host waits for this agent to report the VM
+# as ready. Only a mounted root filesystem is needed.
+DefaultDependencies=no
+After=local-fs.target dicer-resolv.service
+Before=network-online.target multi-user.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/dicer-agent serve --vsock-port 1024
+Restart=always
+RestartSec=1
+# Only the agent itself is killed on restart; workloads it started (exec,
+# background jobs, shells) keep running. They are still cleaned up at
+# shutdown when the unit's cgroup is torn down.
+KillMode=process
+OOMScoreAdjust=-900
+LimitNOFILE=1048576
+TasksMax=infinity
+
+[Install]
+WantedBy=sysinit.target

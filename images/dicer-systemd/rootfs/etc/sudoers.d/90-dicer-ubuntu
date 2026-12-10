@@ -1,0 +1,2 @@
+# Default DicerVM user: passwordless sudo.
+ubuntu ALL=(ALL) NOPASSWD:ALL
