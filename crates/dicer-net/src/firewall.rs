@@ -8,9 +8,12 @@
 //!   subnet to anywhere outside it.
 //! * `vm-<tap>`: hook `forward`, the per-VM allow/drop policy (and, in
 //!   isolated mode, the rule that keeps VMs apart).
+//! * `vm-<tap>-in`: hook `input`, the same allow/drop policy for traffic the
+//!   VM sends to the host's own addresses (such as a proxy bound to a dummy
+//!   interface), which never passes `forward`.
 //!
-//! Each batch adds the table and chain (a no-op when they exist), flushes the
-//! chain and adds its rules, so applying it twice leaves the same ruleset.
+//! Each batch adds the table and chains (a no-op when they exist), flushes
+//! them and adds their rules, so applying it twice leaves the same ruleset.
 //! Deletion adds the chain first so it never fails on a missing chain.
 //!
 //! Note that an `accept` in one table does not override a `drop` in another:
@@ -45,6 +48,10 @@ pub fn nat_chain_name(group: &str) -> String {
 
 pub fn vm_chain_name(tap: &str) -> String {
     format!("vm-{tap}")
+}
+
+pub fn vm_input_chain_name(tap: &str) -> String {
+    format!("vm-{tap}-in")
 }
 
 /// How the per-VM chain recognises the VM's packets.
@@ -170,26 +177,40 @@ fn rule(chain: &str, comment: &str, expr: Vec<Statement<'static>>) -> NfListObje
     })
 }
 
-/// Adds `chain` (and the table), empties it, then adds `rules`.
-fn replace_chain(chain: Chain<'static>, rules: Vec<NfListObject<'static>>) -> Nftables<'static> {
-    let mut b = Batch::new();
-    b.add(NfListObject::Table(table()));
+/// Adds `chain`, empties it, then adds `rules`.
+fn add_replace_chain(
+    b: &mut Batch<'static>,
+    chain: Chain<'static>,
+    rules: Vec<NfListObject<'static>>,
+) {
     b.add(NfListObject::Chain(chain.clone()));
     b.add_cmd(NfCmd::Flush(FlushObject::Chain(chain)));
     for r in rules {
         b.add(r);
     }
+}
+
+/// Adds `chain` (and the table), empties it, then adds `rules`.
+fn replace_chain(chain: Chain<'static>, rules: Vec<NfListObject<'static>>) -> Nftables<'static> {
+    let mut b = Batch::new();
+    b.add(NfListObject::Table(table()));
+    add_replace_chain(&mut b, chain, rules);
     b.to_nftables()
+}
+
+/// Deletes `name`, adding it first so that this never fails.
+fn add_delete_chain(b: &mut Batch<'static>, name: String) {
+    b.add(NfListObject::Chain(plain_chain(name.clone())));
+    // A chain cannot be deleted while it holds rules.
+    b.add_cmd(NfCmd::Flush(FlushObject::Chain(plain_chain(name.clone()))));
+    b.delete(NfListObject::Chain(plain_chain(name)));
 }
 
 /// Deletes `name` without failing when it (or the table) is missing.
 fn delete_chain(name: String) -> Nftables<'static> {
     let mut b = Batch::new();
     b.add(NfListObject::Table(table()));
-    b.add(NfListObject::Chain(plain_chain(name.clone())));
-    // A chain cannot be deleted while it holds rules.
-    b.add_cmd(NfCmd::Flush(FlushObject::Chain(plain_chain(name.clone()))));
-    b.delete(NfListObject::Chain(plain_chain(name)));
+    add_delete_chain(&mut b, name);
     b.to_nftables()
 }
 
@@ -297,30 +318,35 @@ pub fn vm_policy_rules(
     rules
 }
 
-/// One VM's forward-policy chain, built from `spec` (whose `allow` and
-/// `drop` should already carry any per-VM override).
+/// One VM's policy chains, built from `spec` (whose `allow` and `drop`
+/// should already carry any per-VM override): `vm-<tap>` on `forward` and
+/// `vm-<tap>-in` on `input` (the same policy, without the VM-to-VM rule,
+/// which in isolated mode would also cut the VM off from its gateway).
 pub fn vm_ruleset(spec: &NetworkSpec, tap: &str, lease: &Lease) -> Nftables<'static> {
-    let chain = vm_chain_name(tap);
     let comment = format!("dicer vm {tap} ({})", spec.group);
     let selector = VmSelector::for_vm(spec, tap, lease);
     let isolated = match spec.mode {
         Mode::Isolated => spec.subnet().ok(),
         Mode::Bridge | Mode::Macvtap => None,
     };
-    let rules = vm_policy_rules(
-        &selector,
-        isolated,
-        &spec.allow,
-        &spec.drop,
-        &spec.effective_dns(),
-    )
-    .into_iter()
-    .map(|r| rule(&chain, &comment, r))
-    .collect();
-    replace_chain(
-        base_chain(chain, NfChainType::Filter, NfHook::Forward, FILTER_PRIORITY),
-        rules,
-    )
+    let dns = spec.effective_dns();
+    let mut b = Batch::new();
+    b.add(NfListObject::Table(table()));
+    for (chain, hook, isolated) in [
+        (vm_chain_name(tap), NfHook::Forward, isolated),
+        (vm_input_chain_name(tap), NfHook::Input, None),
+    ] {
+        let rules = vm_policy_rules(&selector, isolated, &spec.allow, &spec.drop, &dns)
+            .into_iter()
+            .map(|r| rule(&chain, &comment, r))
+            .collect();
+        add_replace_chain(
+            &mut b,
+            base_chain(chain, NfChainType::Filter, hook, FILTER_PRIORITY),
+            rules,
+        );
+    }
+    b.to_nftables()
 }
 
 /// The chains in `chains` (names in the `dicer` table) that belong to the
@@ -333,6 +359,7 @@ pub fn group_chains(group: &str, tap_prefix: &str, chains: &[String]) -> Vec<Str
         .filter(|c| {
             **c == nat
                 || c.strip_prefix("vm-")
+                    .map(|t| t.strip_suffix("-in").unwrap_or(t))
                     .is_some_and(|tap| crate::is_tap_name(tap_prefix, tap))
         })
         .cloned()
@@ -345,7 +372,11 @@ pub fn chain_teardown(name: &str) -> Nftables<'static> {
 }
 
 pub fn vm_teardown(tap: &str) -> Nftables<'static> {
-    delete_chain(vm_chain_name(tap))
+    let mut b = Batch::new();
+    b.add(NfListObject::Table(table()));
+    add_delete_chain(&mut b, vm_chain_name(tap));
+    add_delete_chain(&mut b, vm_input_chain_name(tap));
+    b.to_nftables()
 }
 
 #[cfg(test)]
@@ -381,12 +412,52 @@ mod tests {
         v["nftables"].as_array().unwrap().clone()
     }
 
+    /// The rules of every chain but the `-in` ones.
     fn rules(n: &Nftables) -> Vec<Value> {
+        chain_rules(n, false)
+    }
+
+    fn chain_rules(n: &Nftables, input: bool) -> Vec<Value> {
         cmds(n)
             .into_iter()
             .filter_map(|c| c.get("add").and_then(|a| a.get("rule")).cloned())
+            .filter(|r| r["chain"].as_str().unwrap().ends_with("-in") == input)
             .map(|r| r["expr"].clone())
             .collect()
+    }
+
+    #[test]
+    fn input_chain_mirrors_the_policy() {
+        let mut s = spec(Mode::Isolated);
+        s.gateway = None;
+        s.drop = vec!["0.0.0.0/0".parse().unwrap()];
+        s.allow = vec!["192.168.222.1:3128".parse().unwrap()];
+        let n = vm_ruleset(&s, "vm7", &lease("169.254.40.6/30", "169.254.40.5"));
+        let c = cmds(&n);
+        let chains: Vec<_> = c
+            .iter()
+            .filter_map(|c| c.get("add").and_then(|a| a.get("chain")))
+            .map(|c| (c["name"].clone(), c["hook"].clone()))
+            .collect();
+        assert_eq!(
+            chains,
+            [
+                (json!("vm-vm7"), json!("forward")),
+                (json!("vm-vm7-in"), json!("input"))
+            ]
+        );
+        let fwd = rules(&n);
+        let inp = chain_rules(&n, true);
+        // The same policy, minus the VM-to-VM isolation rule.
+        assert_eq!(fwd.len(), inp.len() + 1);
+        assert_eq!(&fwd[1..], &inp[..]);
+        assert_eq!(inp[0][3]["match"]["right"], 3128);
+
+        let verbs: Vec<_> = cmds(&vm_teardown("vm7"))
+            .iter()
+            .filter_map(|c| c.get("delete").map(|d| d["chain"]["name"].clone()))
+            .collect();
+        assert_eq!(verbs, [json!("vm-vm7"), json!("vm-vm7-in")]);
     }
 
     #[test]
@@ -596,13 +667,20 @@ mod tests {
     #[test]
     fn picks_the_groups_chains() {
         let chains: Vec<String> = [
-            "nat-adm", "nat-sbox", "vm-adm1", "vm-adm12", "vm-sbox1", "vm-admx",
+            "nat-adm",
+            "nat-sbox",
+            "vm-adm1",
+            "vm-adm1-in",
+            "vm-adm12",
+            "vm-sbox1",
+            "vm-admx",
+            "vm-admx-in",
         ]
         .map(String::from)
         .to_vec();
         assert_eq!(
             group_chains("adm", "adm", &chains),
-            vec!["nat-adm", "vm-adm1", "vm-adm12"]
+            vec!["nat-adm", "vm-adm1", "vm-adm1-in", "vm-adm12"]
         );
         assert_eq!(group_chains("other", "o", &chains), Vec::<String>::new());
     }

@@ -234,12 +234,16 @@ async fn isolated_mode_end_to_end() {
         .unwrap_or_else(|| panic!("no port rule in:\n{text}"));
     let drop_rule = text.find("10.0.0.0/8 drop").expect("drop rule");
     assert!(port_rule < drop_rule, "{text}");
+    // The same policy guards the host's own addresses, without the
+    // isolation rule.
+    assert_eq!(rule_count(&format!("{chain}-in")), 6);
 
     net.delete_vm_iface(&iface).await.unwrap();
     net.delete_vm_iface(&iface).await.unwrap();
     assert!(link(&links(None), &tap).is_none());
     assert!(!iface.netns_path().unwrap().exists());
     assert!(!chains().contains(&format!("vm-{tap}")));
+    assert!(!chains().contains(&format!("vm-{tap}-in")));
 
     net.teardown_group(&s).await.unwrap();
     assert!(!chains().contains(&"nat-ti".to_string()));
