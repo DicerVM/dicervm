@@ -126,7 +126,7 @@ pub async fn obtain(
     } else if o.adopt_host {
         let f = home()?.join(p.host_file);
         eprintln!(
-            "Warning: adopting {} from the host. The proxy refreshes this login and rotates its refresh token, after which {} on this host has to log in again. A dedicated login (the default) avoids that.",
+            "Warning: adopting {}; once the proxy refreshes it, {} on this host must log in again",
             f.display(),
             spec.title
         );
@@ -182,10 +182,10 @@ fn have(program: &str) -> bool {
 
 async fn run_login(program: &str, args: &[&str], env: (&str, &Path)) -> anyhow::Result<()> {
     eprintln!(
-        "Running `{program} {}` with {}={} for a login that only DicerVM uses.",
-        args.join(" "),
+        "Running {}={} {program} {}",
         env.0,
-        env.1.display()
+        env.1.display(),
+        args.join(" ")
     );
     let status = tokio::process::Command::new(program)
         .args(args)
@@ -236,10 +236,9 @@ async fn login(spec: &Spec, p: &ProxySpec, dir: &Path) -> anyhow::Result<()> {
             };
             let v = dicer_proxy::login::github_app_user(&o, |uri, code| {
                 eprintln!(
-                    "Log in to GitHub for {}: open {uri} and enter the code {code}",
+                    "GitHub login for {}: open {uri} and enter {code}",
                     spec.title
                 );
-                eprintln!("Waiting for the login to be approved...");
             })
             .await?;
             write_private(

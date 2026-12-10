@@ -484,7 +484,10 @@ fn copy_credentials_without_proxy() {
     assert_eq!(mode(&e.guest().join(".pi/agent")), 0o700);
     std::fs::remove_dir_all(e.guest().join(".pi")).unwrap();
     let (_, err) = e.ok(&["pi", "--no-install"]);
-    assert!(err.contains("No credentials copied"), "{err}");
+    assert!(
+        err.contains("No credentials (see --copy-credentials)"),
+        "{err}"
+    );
     assert!(!e.guest().join(".pi").exists());
 
     // `dicer workspace`: a clean shell; its subcommand names are reserved.

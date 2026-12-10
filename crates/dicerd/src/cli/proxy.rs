@@ -505,7 +505,7 @@ pub async fn oauth(cmd: OauthCmd) -> anyhow::Result<i32> {
             dicer_proxy::login::xai(&o, rx, |url| {
                 eprintln!("Open this URL in a browser to log in to xAI:\n\n  {url}\n");
                 eprintln!(
-                    "Waiting for the redirect to http://127.0.0.1:{port}/callback. If it cannot reach this host, paste the code or the full redirect URL here and press Enter."
+                    "Callback: http://127.0.0.1:{port}/callback (or paste the code or redirect URL)"
                 );
             })
             .await?
@@ -518,7 +518,6 @@ pub async fn oauth(cmd: OauthCmd) -> anyhow::Result<i32> {
             };
             dicer_proxy::login::github_app_user(&o, |uri, code| {
                 eprintln!("Open {uri} and enter the code {code}");
-                eprintln!("Waiting for the login to be approved...");
             })
             .await?
         }

@@ -340,17 +340,12 @@ async fn prepare(
         egress::add_rules(c, host, spec, e.p, !a.no_install).await?;
         if !a.no_install {
             egress::install_helper(c, host, &e.info, e.ip, &token).await?;
-            eprintln!(
-                "Guest traffic goes through the egress proxy at {} (proxy client {host})",
-                e.ip
-            );
+            eprintln!("Proxy: {} (client {host})", e.ip);
         }
         if let Ok(d) = c.get::<VmDescription>(&format!("/vm/{}", seg(host))).await
             && d.network.mode != "isolated"
         {
-            eprintln!(
-                "Note: the VM is not in isolated network mode. Its credentials stay on this host either way, but only isolated mode stops it from bypassing the proxy."
-            );
+            eprintln!("Warning: {host} is not in isolated network mode and can bypass the proxy");
         }
     }
 
@@ -364,14 +359,14 @@ async fn prepare(
             0o644,
         )
         .await?;
-        eprintln!("Synced git identity and preferences");
+        eprintln!("Copied git identity");
     }
 
     match egress {
         Some(e) => write_placeholders(c, spec, a, host, &home, &e.cred, true).await?,
         None if a.copy_credentials => copy_credentials(c, spec, a, host, &home).await?,
         None if spec.command.is_some() => {
-            eprintln!("No credentials copied: log in inside the VM, or pass --copy-credentials")
+            eprintln!("No credentials (see --copy-credentials)")
         }
         None => {}
     }
@@ -488,10 +483,7 @@ async fn write_placeholders(
         .await?;
     }
     if fresh {
-        eprintln!(
-            "Wrote placeholder credentials; the proxy adds the real ones (from {})",
-            cred.path.display()
-        );
+        eprintln!("Credentials: {} via proxy", cred.path.display());
     }
     Ok(())
 }
@@ -548,17 +540,9 @@ async fn copy_credentials(
         copied.push(format!("~/{rel}"));
     }
     if copied.is_empty() {
-        eprintln!("No {} credential files found to copy", spec.title);
+        eprintln!("No {} credentials found", spec.title);
     } else {
-        eprintln!(
-            "Copied {} into the VM: {}",
-            if copied.len() == 1 {
-                "a credential file"
-            } else {
-                "credential files"
-            },
-            copied.join(", ")
-        );
+        eprintln!("Copied {}", copied.join(", "));
     }
     Ok(())
 }
