@@ -9,6 +9,7 @@ pub mod ca;
 pub mod cp;
 pub mod error;
 pub mod exec;
+pub mod finalise;
 pub mod forward;
 pub mod fs;
 pub mod health;
@@ -43,6 +44,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/fs/watch", get(fs::watch))
         .route("/v1/shell", get(shell::shell))
         .route("/v1/secrets/sync", post(boot::sync_handler))
+        .route("/v1/finalise", post(finalise::finalise))
         .route("/v1/forward", get(forward::forward))
         .with_state(state)
 }

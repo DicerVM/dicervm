@@ -11,6 +11,7 @@ pub mod cp;
 pub mod duration;
 pub mod error;
 pub mod exec;
+pub mod finalise;
 pub mod fs;
 pub mod node;
 pub mod secret;

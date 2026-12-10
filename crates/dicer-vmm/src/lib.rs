@@ -7,11 +7,14 @@
 pub mod vsock;
 
 use anyhow::{Context, bail};
-use firecracker::sdk::{
-    Vm, VmBuilder,
-    types::{
-        BootSource, Drive, MachineConfiguration, NetworkInterface, SnapshotCreateParams,
-        SnapshotLoadParams, Vsock,
+use firecracker::{
+    api::ClientInfo,
+    sdk::{
+        Client, VmBuilder,
+        types::{
+            BootSource, Drive, InstanceActionInfoActionType, MachineConfiguration,
+            NetworkInterface, PartialDrive, SnapshotCreateParams, VmState, Vsock,
+        },
     },
 };
 use std::{
@@ -69,6 +72,24 @@ impl VmSpec {
     pub fn pid_file(&self) -> PathBuf {
         self.run_dir.join("firecracker.pid")
     }
+    /// Symlink to the root disk. Firecracker runs with `run_dir` as its working
+    /// directory and is given the drive as the relative path [`ROOT_DISK_LINK`],
+    /// so a memory snapshot does not name a host device: a VM restored from it
+    /// in another run directory opens its own disk.
+    pub fn root_disk_link(&self) -> PathBuf {
+        self.run_dir.join(ROOT_DISK_LINK)
+    }
+}
+
+/// Drive path handed to Firecracker, relative to the VM's run directory.
+pub const ROOT_DISK_LINK: &str = "rootfs";
+
+/// Point `link` at `target`, replacing it atomically.
+fn replace_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
+    let tmp = link.with_extension("tmp-link");
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(target, &tmp)?;
+    std::fs::rename(&tmp, link)
 }
 
 /// Kill a Firecracker process left behind in `run_dir` (e.g. by a daemon that
@@ -127,7 +148,7 @@ pub fn boot_args(ip_arg: Option<&str>, extra: &[&str]) -> String {
 pub struct Machine {
     pid: Option<u32>,
     exited: watch::Receiver<Option<std::process::ExitStatus>>,
-    vm: Vm,
+    client: Client,
     pub spec: VmSpec,
 }
 
@@ -170,8 +191,16 @@ async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result
         .create(true)
         .append(true)
         .open(&spec.console_log)?;
+    replace_symlink(&spec.root_disk, &spec.root_disk_link())
+        .with_context(|| format!("link {}", spec.root_disk_link().display()))?;
+    // Opened before fork: only setns(2) runs in the child.
+    let netns = match &spec.netns {
+        Some(p) => Some(std::fs::File::open(p).with_context(|| format!("open {}", p.display()))?),
+        None => None,
+    };
     let mut cmd = Command::new(&cfg.binary);
-    cmd.arg("--api-sock")
+    cmd.current_dir(&spec.run_dir)
+        .arg("--api-sock")
         .arg(spec.api_socket())
         .arg("--id")
         .arg(&spec.id)
@@ -182,7 +211,10 @@ async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result
     // SAFETY: setsid is async-signal-safe. A new session keeps terminal signals
     // aimed at the daemon away from the VMM.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
+            if let Some(ns) = &netns {
+                nix::sched::setns(ns, nix::sched::CloneFlags::CLONE_NEWNET)?;
+            }
             nix::unistd::setsid()
                 .map(|_| ())
                 .map_err(std::io::Error::from)
@@ -238,7 +270,7 @@ impl Machine {
                 is_root_device: true,
                 cache_type: Default::default(),
                 is_read_only: Some(false),
-                path_on_host: Some(spec.root_disk.display().to_string()),
+                path_on_host: Some(ROOT_DISK_LINK.into()),
                 rate_limiter: None,
                 io_engine: Default::default(),
                 socket: None,
@@ -263,7 +295,7 @@ impl Machine {
                 Ok(Self {
                     pid,
                     exited,
-                    vm,
+                    client: vm.into_client(),
                     spec,
                 })
             }
@@ -274,7 +306,12 @@ impl Machine {
         }
     }
 
-    /// Spawn Firecracker and restore a snapshot taken with [`Machine::snapshot`].
+    /// Spawn Firecracker, restore a snapshot taken with [`Machine::snapshot`]
+    /// and resume it.
+    ///
+    /// The snapshot may come from another VM (a memory fork): the vsock socket
+    /// and the TAP device are overridden with this spec's, and the drive is
+    /// opened through this spec's run directory (see [`VmSpec::root_disk_link`]).
     pub async fn restore(
         cfg: &FirecrackerConfig,
         spec: VmSpec,
@@ -282,28 +319,21 @@ impl Machine {
         memory: &Path,
     ) -> anyhow::Result<Self> {
         let mut child = spawn_process(cfg, &spec).await?;
-        let params = SnapshotLoadParams {
-            snapshot_path: snapshot.display().to_string(),
-            mem_file_path: Some(memory.display().to_string()),
-            mem_backend: None,
-            enable_diff_snapshots: None,
-            track_dirty_pages: Some(spec.track_dirty_pages),
-            resume_vm: Some(true),
-            network_overrides: vec![],
-        };
-        match firecracker::sdk::restore(spec.api_socket(), params).await {
-            Ok(vm) => {
+        let client = firecracker::sdk::connection::connect(spec.api_socket());
+        let body = load_params(&spec, snapshot, memory);
+        match put_raw(&client, "/snapshot/load", &body).await {
+            Ok(()) => {
                 let (pid, exited) = watch_exit(child);
                 Ok(Self {
                     pid,
                     exited,
-                    vm,
+                    client,
                     spec,
                 })
             }
             Err(e) => {
                 let _ = child.kill().await;
-                Err(anyhow::anyhow!("restore snapshot: {e}"))
+                Err(e.context("restore snapshot"))
             }
         }
     }
@@ -313,23 +343,53 @@ impl Machine {
     }
 
     pub async fn pause(&self) -> anyhow::Result<()> {
-        self.vm
-            .pause()
+        self.client
+            .patch_vm()
+            .body_map(|b| b.state(VmState::Paused))
+            .send()
             .await
-            .map_err(|e| anyhow::anyhow!("pause: {e}"))
+            .map_err(|e| anyhow::anyhow!("pause: {e}"))?;
+        Ok(())
     }
 
     pub async fn resume(&self) -> anyhow::Result<()> {
-        self.vm
-            .resume()
+        self.client
+            .patch_vm()
+            .body_map(|b| b.state(VmState::Resumed))
+            .send()
             .await
-            .map_err(|e| anyhow::anyhow!("resume: {e}"))
+            .map_err(|e| anyhow::anyhow!("resume: {e}"))?;
+        Ok(())
+    }
+
+    /// Switch the root drive's host backing to `device` (re-pointing the run
+    /// directory's disk link). Used after the running VM's disk was committed.
+    pub async fn swap_root_disk(&self, device: &Path) -> anyhow::Result<()> {
+        let link = self.spec.root_disk_link();
+        replace_symlink(device, &link).with_context(|| format!("link {}", link.display()))?;
+        self.client
+            .patch_guest_drive_by_id()
+            .drive_id("rootfs")
+            .body(PartialDrive {
+                drive_id: "rootfs".into(),
+                path_on_host: Some(ROOT_DISK_LINK.into()),
+                rate_limiter: None,
+            })
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("update root drive: {e}"))?;
+        Ok(())
+    }
+
+    /// The root disk the VM currently uses (the target of its disk link).
+    pub fn root_disk(&self) -> anyhow::Result<PathBuf> {
+        let link = self.spec.root_disk_link();
+        std::fs::read_link(&link).with_context(|| format!("read {}", link.display()))
     }
 
     /// Take a full snapshot. The VM must be paused.
     pub async fn snapshot(&self, snapshot: &Path, memory: &Path) -> anyhow::Result<()> {
-        self.vm
-            .client()
+        self.client
             .create_snapshot()
             .body(SnapshotCreateParams {
                 snapshot_path: snapshot.display().to_string(),
@@ -345,10 +405,13 @@ impl Machine {
     /// Ask the guest to reboot via Ctrl-Alt-Del (x86 only). With `reboot=k`
     /// a guest reboot makes Firecracker exit.
     pub async fn ctrl_alt_del(&self) -> anyhow::Result<()> {
-        self.vm
-            .send_ctrl_alt_del()
+        self.client
+            .create_sync_action()
+            .body_map(|b| b.action_type(InstanceActionInfoActionType::SendCtrlAltDel))
+            .send()
             .await
-            .map_err(|e| anyhow::anyhow!("send ctrl-alt-del: {e}"))
+            .map_err(|e| anyhow::anyhow!("send ctrl-alt-del: {e}"))?;
+        Ok(())
     }
 
     /// Has the VMM exited?
@@ -378,9 +441,85 @@ impl Machine {
     }
 }
 
+/// `PUT /snapshot/load` body. Built by hand: `vsock_override` (Firecracker
+/// 1.14+) is missing from the `firecracker` crate's types.
+fn load_params(spec: &VmSpec, snapshot: &Path, memory: &Path) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "snapshot_path": snapshot.display().to_string(),
+        "mem_backend": {
+            "backend_type": "File",
+            "backend_path": memory.display().to_string(),
+        },
+        "track_dirty_pages": spec.track_dirty_pages,
+        "resume_vm": true,
+        "vsock_override": { "uds_path": spec.vsock_socket().display().to_string() },
+    });
+    if let Some((tap, _)) = &spec.tap {
+        body["network_overrides"] = serde_json::json!([
+            { "iface_id": "eth0", "host_dev_name": tap }
+        ]);
+    }
+    body
+}
+
+/// A raw `PUT` to the Firecracker API.
+async fn put_raw(client: &Client, path: &str, body: &serde_json::Value) -> anyhow::Result<()> {
+    let resp = client
+        .client()
+        .put(format!("{}{path}", client.baseurl()))
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .send()
+        .await
+        .with_context(|| format!("PUT {path}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        bail!("PUT {path}: {status}: {}", text.trim());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_overrides() {
+        let spec = VmSpec {
+            id: "child-2".into(),
+            vcpus: 1,
+            mem_mib: 512,
+            kernel: "/k".into(),
+            boot_args: String::new(),
+            root_disk: "/dev/mapper/x".into(),
+            tap: Some(("tap2".into(), [2, 0, 0, 0, 0, 2])),
+            run_dir: "/run/d/vms/child-2".into(),
+            console_log: "/log".into(),
+            track_dirty_pages: false,
+            netns: None,
+        };
+        let b = load_params(&spec, Path::new("/s/vm.snap"), Path::new("/s/vm.mem"));
+        assert_eq!(b["mem_backend"]["backend_path"], "/s/vm.mem");
+        assert_eq!(
+            b["vsock_override"]["uds_path"],
+            "/run/d/vms/child-2/vsock.sock"
+        );
+        assert_eq!(b["network_overrides"][0]["host_dev_name"], "tap2");
+        assert_eq!(b["resume_vm"], true);
+        let offline = VmSpec { tap: None, ..spec };
+        let b = load_params(&offline, Path::new("/a"), Path::new("/b"));
+        assert!(b.get("network_overrides").is_none());
+    }
+
+    #[test]
+    fn symlink_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let l = d.path().join("rootfs");
+        replace_symlink(Path::new("/dev/a"), &l).unwrap();
+        replace_symlink(Path::new("/dev/b"), &l).unwrap();
+        assert_eq!(std::fs::read_link(&l).unwrap(), PathBuf::from("/dev/b"));
+    }
 
     #[test]
     fn mac_format() {

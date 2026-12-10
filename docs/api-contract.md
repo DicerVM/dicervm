@@ -190,8 +190,14 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
 - `POST /vm/{h}/commit`
   - Optional body `{mode? ""|"disk"|"memory", tags?, labels? {}, cache_key?}`.
   - Disk mode needs a **stopped persistent** VM; otherwise 409 `source VM must be stopped`.
+  - Memory mode ("hot fork") needs a **running persistent** VM with a NIC and a
+    guest agent that has `POST /v1/finalise` (409 otherwise; 400 for
+    `network: none`; 501 on runtimes without snapshots). The VM is paused while
+    its disk is committed and its memory and device state are snapshotted, then
+    resumed.
   - Response 200:
-    `{hostname, commit_id, status:"committed", parent_status?, mode, tags?, labels?, cache_key?}`.
+    `{hostname, commit_id, status:"committed", parent_status, mode, tags?, labels?, cache_key?}`;
+    `parent_status` is `stopped` (disk) or `running` (memory).
   - Commit IDs look like `cmt-<host>-<16 hex>`.
 - `GET /vm/commits?tag=a&tag=b&cache_key=&source=&mode=` → 200
   `[]{commit_id, source_hostname, source_host_group, created_at, mode, tags?, labels?, cache_key?}`.
@@ -201,9 +207,19 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
     `network {mode, allow, drop}`, `tags []`, `tag_mode "append"|"replace"`,
     `secrets []`, `persistent bool`, `fixups [] ⊆ {hostname, machine-id, ssh-host-keys}`,
     `vcpu int`, `ram_bytes int64`.
-  - An empty list means "clear" (for `fixups`, "disable").
+  - An empty list means "clear" (for `fixups`, "disable"); `fixups` also
+    accepts `["all"]` and `["none"]`. `persistent` defaults to true.
+  - Memory commits: the child resumes the captured RAM. `vcpu`/`ram_bytes`
+    other than the source's, `network.mode: "none"` and anything short of all
+    three fixups are 400. Until the agent has applied the child's identity
+    (hostname, address and MAC on eth0, machine-id, SSH host keys, clock,
+    entropy, secrets) the node shows `fork_finalisation_pending: true` and its
+    TAP is down (network quarantine). `wait=agent` returns after
+    finalisation; `wait=none` returns at once. A failed finalisation deletes
+    the child (502 when waiting; 408 on timeout).
   - Response 200:
-    `{hostname, source_hostname, commit_id?, status:"forked", parent_status?, child_status?, mode, persistent}`.
+    `{hostname, source_hostname, commit_id?, status:"forked", parent_status:"unchanged", child_status, mode, persistent}`;
+    `child_status` is `starting` with `wait=none`, else `running`.
 
 ---
 

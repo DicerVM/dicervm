@@ -504,6 +504,29 @@ impl HostNetwork {
         Ok(())
     }
 
+    /// Sets the VM's TAP down (`up == false`) or up again. A down TAP drops
+    /// everything the guest sends or would receive: used to quarantine a
+    /// memory fork until it has taken on its own identity.
+    pub async fn set_vm_iface_up(&self, iface: &VmIface, up: bool) -> Result<()> {
+        async fn set(h: Handle, tap: String, up: bool) -> Result<()> {
+            let idx = require_link(&h, &tap).await?;
+            let b = LinkUnspec::new_with_index(idx);
+            let b = if up { b.up() } else { b.down() };
+            h.link()
+                .set(b.build())
+                .execute()
+                .await
+                .with_context(|| format!("setting {tap} {}", if up { "up" } else { "down" }))
+        }
+        let tap = iface.tap.clone();
+        match &iface.netns {
+            None => set(self.handle.clone(), tap, up).await,
+            Some(name) => {
+                netns::run_in(netns::path(name), move |h| Box::pin(set(h, tap, up))).await
+            }
+        }
+    }
+
     /// Removes the group's NAT chain and, in bridge mode, its bridge. VM
     /// interfaces should be deleted first. Leaves `ip_forward` alone.
     pub async fn teardown_group(&self, spec: &NetworkSpec) -> Result<()> {

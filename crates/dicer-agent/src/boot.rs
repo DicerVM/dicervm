@@ -354,7 +354,7 @@ fn write_if_changed(path: &Path, data: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn apply_hostname(p: &BootPaths, hostname: &str) -> anyhow::Result<()> {
+pub(crate) fn apply_hostname(p: &BootPaths, hostname: &str) -> anyhow::Result<()> {
     if p.set_kernel_hostname {
         nix::unistd::sethostname(hostname).context("sethostname")?;
     }
@@ -393,7 +393,7 @@ pub fn hosts_with(hosts: &str, hostname: &str) -> String {
     out
 }
 
-fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
+pub(crate) fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
     let mut conf = String::from("# Written by dicer-agent\n");
     for s in servers {
         conf.push_str(&format!("nameserver {s}\n"));
@@ -402,12 +402,12 @@ fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn regen_machine_id(etc: &Path) -> anyhow::Result<()> {
+pub(crate) fn regen_machine_id(etc: &Path) -> anyhow::Result<()> {
     let id = format!("{:032x}\n", rand::random::<u128>());
     write_atomic(&etc.join("machine-id"), id.as_bytes(), 0o444, None)
 }
 
-fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
+pub(crate) fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
     let ssh = etc.join("ssh");
     if let Ok(rd) = std::fs::read_dir(&ssh) {
         for e in rd.flatten() {
@@ -441,7 +441,7 @@ fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     crate::process::DEFAULT_PATH
         .split(':')
         .map(|d| Path::new(d).join(name))
@@ -577,12 +577,12 @@ pub fn apply_secrets(dir: &Path, secrets: &[SecretFile]) -> anyhow::Result<usize
 
 /// Marker recording that this userdata already ran on this VM; holds the exit
 /// code. Keyed by hostname too, so a fork with the same userdata runs it again.
-fn userdata_marker(state: &AppState, cfg: &BootConfig) -> PathBuf {
+pub(crate) fn userdata_marker(state: &AppState, cfg: &BootConfig) -> PathBuf {
     let hash = short_hash(&[&cfg.hostname, &cfg.userdata]);
     state.state_dir.join(format!("userdata-{hash}.done"))
 }
 
-fn short_hash(parts: &[&str]) -> String {
+pub(crate) fn short_hash(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p.as_bytes());
