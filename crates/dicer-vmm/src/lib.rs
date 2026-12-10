@@ -66,6 +66,43 @@ impl VmSpec {
     pub fn vsock_socket(&self) -> PathBuf {
         self.run_dir.join("vsock.sock")
     }
+    pub fn pid_file(&self) -> PathBuf {
+        self.run_dir.join("firecracker.pid")
+    }
+}
+
+/// Kill a Firecracker process left behind in `run_dir` (e.g. by a daemon that
+/// died), identified by its pid file and checked against its command line.
+pub async fn kill_stale(run_dir: &Path) {
+    let pid_file = run_dir.join("firecracker.pid");
+    let Some(pid) = std::fs::read_to_string(&pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+    else {
+        return;
+    };
+    let sock = run_dir.join("firecracker.sock");
+    let ours = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|c| {
+            let c = String::from_utf8_lossy(&c);
+            c.contains("firecracker") && c.contains(&*sock.to_string_lossy())
+        })
+        .unwrap_or(false);
+    if ours {
+        tracing::warn!(
+            "killing stale firecracker (pid {pid}) in {}",
+            run_dir.display()
+        );
+        let target = nix::unistd::Pid::from_raw(pid);
+        let _ = nix::sys::signal::kill(target, nix::sys::signal::Signal::SIGKILL);
+        for _ in 0..100 {
+            if !Path::new(&format!("/proc/{pid}")).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let _ = std::fs::remove_file(pid_file);
 }
 
 /// Format a MAC address as `aa:bb:cc:dd:ee:ff`.
@@ -122,6 +159,7 @@ fn kill_pid(pid: Option<u32>) {
 async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result<Child> {
     std::fs::create_dir_all(&spec.run_dir)
         .with_context(|| format!("create {}", spec.run_dir.display()))?;
+    kill_stale(&spec.run_dir).await;
     if let Some(parent) = spec.console_log.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -153,6 +191,9 @@ async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result
     let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn {}", cfg.binary.display()))?;
+    if let Some(pid) = child.id() {
+        let _ = std::fs::write(spec.pid_file(), pid.to_string());
+    }
 
     // Wait for the API socket.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -329,6 +370,7 @@ impl Machine {
         }
         let _ = std::fs::remove_file(self.spec.api_socket());
         let _ = std::fs::remove_file(self.spec.vsock_socket());
+        let _ = std::fs::remove_file(self.spec.pid_file());
     }
 
     pub async fn kill(&self) {

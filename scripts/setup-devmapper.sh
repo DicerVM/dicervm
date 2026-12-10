@@ -132,7 +132,20 @@ create_pool() {
 	dmsetup create "$POOL_NAME" --table "$table"
 }
 
+# containerd's Transfer service only unpacks into snapshotters listed in its
+# unpack_config. Setting the list replaces the default (overlayfs only), so
+# both are listed.
+platform_string() {
+	case "$(uname -m)" in
+	x86_64) echo linux/amd64 ;;
+	aarch64) echo linux/arm64 ;;
+	*) echo "linux/$(uname -m)" ;;
+	esac
+}
+
 config_snippet() {
+	local platform
+	platform=$(platform_string)
 	cat <<EOF
 [plugins."io.containerd.snapshotter.v1.devmapper"]
   pool_name = "$POOL_NAME"
@@ -140,6 +153,16 @@ config_snippet() {
   base_image_size = "$BASE_IMAGE_SIZE"
   fs_type = "ext4"
   discard_blocks = true
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "$platform"
+  snapshotter = "overlayfs"
+  differ = "walking"
+
+[[plugins."io.containerd.transfer.v1.local".unpack_config]]
+  platform = "$platform"
+  snapshotter = "devmapper"
+  differ = "walking"
 EOF
 }
 

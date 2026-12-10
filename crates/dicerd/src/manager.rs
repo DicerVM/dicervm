@@ -591,8 +591,11 @@ impl Manager {
 
     pub async fn delete(&self, host: &str, force: bool) -> ApiResult<bool> {
         let vm = self.vm(host).await?;
-        self.destroy(&vm, force)
+        // Run detached so a client disconnect can't abort a half-done teardown.
+        let me = self.arc();
+        tokio::spawn(async move { me.destroy(&vm, force).await })
             .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))
     }
 
@@ -660,6 +663,15 @@ impl Manager {
     /// `POST /vm/{h}/shutdown`: stop the guest. Persistent VMs become
     /// `Stopped`; ephemeral ones are removed.
     pub async fn shutdown(&self, host: &str, force: bool) -> ApiResult<()> {
+        // Run detached so a client disconnect can't abort a half-done stop.
+        let me = self.arc();
+        let host = host.to_string();
+        tokio::spawn(async move { me.shutdown_inner(&host, force).await })
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    }
+
+    async fn shutdown_inner(&self, host: &str, force: bool) -> ApiResult<()> {
         let vm = self.vm(host).await?;
         let rec = self.record(host)?;
         if !rec.persistent {

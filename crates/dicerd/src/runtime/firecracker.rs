@@ -149,11 +149,25 @@ impl Instance for FcInstance {
         self.machine.snapshot(snapshot, memory).await
     }
     async fn request_stop(&self) -> anyhow::Result<()> {
-        // Ctrl-Alt-Del makes systemd reboot; with reboot=k Firecracker then exits.
+        // A guest reboot makes Firecracker exit (reboot=k). Ask systemd via the
+        // agent first; fall back to Ctrl-Alt-Del (x86_64 only).
+        let req = axum::http::Request::post(
+            "/v1/exec?cmd=systemctl&args=reboot&args=--no-block&buffered=true&uid=0",
+        )
+        .header(axum::http::header::HOST, "agent")
+        .body(axum::body::Body::empty())?;
+        let via_agent = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::agent::send(self, req),
+        )
+        .await;
+        if matches!(via_agent, Ok(Ok(ref r)) if r.status().is_success()) {
+            return Ok(());
+        }
         if cfg!(target_arch = "x86_64") {
             self.machine.ctrl_alt_del().await
         } else {
-            anyhow::bail!("graceful stop via ctrl-alt-del is x86_64 only")
+            anyhow::bail!("the guest agent did not accept the reboot request")
         }
     }
     async fn wait_exit(&self) {
@@ -314,6 +328,7 @@ impl Runtime for FirecrackerRuntime {
         hostname: &str,
         net: Option<&NetworkSpec>,
     ) -> anyhow::Result<()> {
+        dicer_vmm::kill_stale(&self.paths.vm_run_dir(hostname)).await;
         let iface = match self.ifaces.lock().await.remove(hostname) {
             Some(i) => Some(i),
             None => net.map(|n| {
@@ -333,6 +348,8 @@ impl Runtime for FirecrackerRuntime {
     }
 
     async fn remove_disk(&self, hostname: &str) -> anyhow::Result<()> {
+        // A VMM left over from a previous daemon would keep the device busy.
+        dicer_vmm::kill_stale(&self.paths.vm_run_dir(hostname)).await;
         self.images.remove_root_disk(hostname).await
     }
 
