@@ -21,6 +21,7 @@ mod layers;
 mod manifest;
 mod mounts;
 mod reference;
+mod registry;
 mod service;
 
 pub use digest::chain_id;
@@ -28,6 +29,7 @@ pub use layers::{NotFound, find_in_layers, normalize_path, resolve_symlink};
 pub use manifest::{host_arch, oci_arch};
 pub use mounts::{MountInfo, mounts_to_device};
 pub use reference::normalize_reference;
+pub use registry::{hosts_toml, is_insecure, registry_host, valid_registry_host};
 pub use service::ImageService;
 pub use service::admin::{
     DiskInfo, ImageInfo, SnapshotInfo, SnapshotKind, disk_key, snapshot_users,
@@ -52,6 +54,12 @@ pub struct ImageConfig {
     /// Snapshotter to unpack images into and create root disks with.
     /// Must give block devices: `devmapper` (default) or `blockfile`.
     pub snapshotter: String,
+    /// Registries pulled from over HTTPS without certificate checks or
+    /// plain HTTP: `host[:port]`, or `*` for every registry.
+    pub insecure_registries: Vec<String>,
+    /// Directory for the `hosts.toml` files of insecure registries; it must
+    /// be readable by containerd.
+    pub hosts_dir: PathBuf,
 }
 
 impl Default for ImageConfig {
@@ -60,6 +68,8 @@ impl Default for ImageConfig {
             socket: PathBuf::from(DEFAULT_SOCKET),
             namespace: DEFAULT_NAMESPACE.to_owned(),
             snapshotter: DEFAULT_SNAPSHOTTER.to_owned(),
+            insecure_registries: Vec::new(),
+            hosts_dir: PathBuf::new(),
         }
     }
 }

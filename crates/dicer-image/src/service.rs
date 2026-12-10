@@ -19,7 +19,9 @@ use containerd_client::services::v1::{
 };
 use containerd_client::to_any;
 use containerd_client::types::Platform;
-use containerd_client::types::transfer::{ImageStore, OciRegistry, UnpackConfiguration};
+use containerd_client::types::transfer::{
+    ImageStore, OciRegistry, RegistryResolver, UnpackConfiguration,
+};
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
@@ -132,7 +134,7 @@ impl ImageService {
         };
         let source = OciRegistry {
             reference: reference.clone(),
-            resolver: None,
+            resolver: self.resolver(&reference)?,
         };
         let destination = ImageStore {
             name: reference.clone(),
@@ -164,6 +166,26 @@ impl ImageService {
             );
         }
         Ok(img)
+    }
+
+    /// A resolver reading `hosts_dir` when the reference's registry is
+    /// insecure.
+    fn resolver(&self, reference: &str) -> Result<Option<RegistryResolver>> {
+        let host = crate::registry_host(reference);
+        if !crate::is_insecure(&self.cfg.insecure_registries, host) {
+            return Ok(None);
+        }
+        if self.cfg.hosts_dir.as_os_str().is_empty() {
+            bail!("insecure registry {host}: no hosts_dir configured");
+        }
+        // containerd resolves relative paths against its own directory.
+        let dir = std::path::absolute(&self.cfg.hosts_dir).context("hosts_dir")?;
+        crate::registry::write_hosts_toml(&dir, host)?;
+        tracing::debug!(%host, "insecure registry");
+        Ok(Some(RegistryResolver {
+            host_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        }))
     }
 
     /// Looks an image up in the image store without pulling it. Returns

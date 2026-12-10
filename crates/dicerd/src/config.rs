@@ -45,14 +45,49 @@ pub struct Config {
     /// (`90s`, `2m`) or a number of seconds. Default 1m.
     #[serde(default)]
     pub shutdown_timeout: Option<DurationValue>,
+    /// GitHub user whose public keys (`https://github.com/<user>.keys`)
+    /// every VM gets, fetched when the VM is created.
     #[serde(default)]
     pub github_user: String,
     #[serde(default)]
     pub ssh_keys: Vec<String>,
+    /// Registries pulled from over plain HTTP or TLS without verification:
+    /// `true` for every registry, or a list of `host[:port]`.
     #[serde(default)]
-    pub insecure_registry: bool,
+    pub insecure_registry: InsecureRegistry,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
+}
+
+/// `insecure_registry`: `true`/`false`, or a list of registry hosts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum InsecureRegistry {
+    #[default]
+    None,
+    All(bool),
+    Hosts(Vec<String>),
+}
+
+impl InsecureRegistry {
+    /// The hosts for [`dicer_image::ImageConfig::insecure_registries`]
+    /// (`*` for all).
+    pub fn hosts(&self) -> Vec<String> {
+        match self {
+            Self::None | Self::All(false) => vec![],
+            Self::All(true) => vec!["*".into()],
+            Self::Hosts(h) => h.iter().map(|h| h.trim().to_string()).collect(),
+        }
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        for h in self.hosts() {
+            if h != "*" && !dicer_image::valid_registry_host(&h) {
+                bail!("insecure_registry: invalid registry host {h:?} (want host or host:port)");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A duration in the config: a Go duration string or a number of seconds.
@@ -146,8 +181,9 @@ pub struct HostGroupConfig {
     pub storage: String,
     #[serde(default)]
     pub storage_size: String,
+    /// Whether the `count` VMs survive daemon restarts (default true).
     #[serde(default)]
-    pub persistent: bool,
+    pub persistent: Option<bool>,
     #[serde(default)]
     pub userdata: String,
     #[serde(default)]
@@ -397,6 +433,11 @@ impl Config {
         if let Some(t) = &self.shutdown_timeout {
             t.parse().context("shutdown_timeout")?;
         }
+        let gh = self.github_user.trim();
+        if !gh.is_empty() && !crate::ghkeys::valid_user(gh) {
+            bail!("github_user {gh:?} is not a valid GitHub user name");
+        }
+        self.insecure_registry.validate()?;
         let mut seen = std::collections::HashSet::new();
         let mut binds: Vec<(&String, std::net::IpAddr)> = vec![];
         for g in &self.host_groups {
@@ -537,7 +578,7 @@ config:
         let g = &cfg.host_groups[0];
         assert_eq!(g.count, 0);
         assert_eq!(g.ram_bytes(), 4 << 30);
-        assert!(g.persistent);
+        assert_eq!(g.persistent, Some(true));
         assert_eq!(cfg.api.port, 8080);
         assert!(cfg.api.auth.enabled);
     }
@@ -667,6 +708,43 @@ config:
         assert!(Config::parse("config:\n  host_groups:\n    - name: a\n      proxy: {}\n    - name: b\n      proxy: {}\n").is_err());
         let cfg = two("192.168.225.1", "192.168.226.1").unwrap();
         assert_eq!(cfg.proxy_groups().count(), 2);
+    }
+
+    #[test]
+    fn persistent_github_user_insecure_registry() {
+        assert_eq!(group("").unwrap().persistent, None);
+        assert_eq!(
+            group("      persistent: false\n").unwrap().persistent,
+            Some(false)
+        );
+
+        let cfg = Config::parse("config: {}\n").unwrap();
+        assert_eq!(cfg.insecure_registry, InsecureRegistry::None);
+        assert!(cfg.insecure_registry.hosts().is_empty());
+        let hosts = |y: &str| Config::parse(y).map(|c| c.insecure_registry.hosts());
+        assert!(
+            hosts("config:\n  insecure_registry: false\n")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            hosts("config:\n  insecure_registry: true\n").unwrap(),
+            vec!["*"]
+        );
+        assert_eq!(
+            hosts("config:\n  insecure_registry: [reg.lan:5000, 10.0.0.2]\n").unwrap(),
+            vec!["reg.lan:5000", "10.0.0.2"]
+        );
+        for bad in [
+            "config:\n  insecure_registry: [http://reg.lan]\n",
+            "config:\n  insecure_registry: [reg.lan/x]\n",
+            "config:\n  insecure_registry: yes please\n",
+            "config:\n  github_user: no/such\n",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
+        let cfg = Config::parse("config:\n  github_user: octocat\n").unwrap();
+        assert_eq!(cfg.github_user, "octocat");
     }
 
     #[test]

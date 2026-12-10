@@ -24,13 +24,19 @@ impl Drop for Daemon {
 
 impl Daemon {
     fn start() -> Self {
+        Self::start_with("      count: 0\n", "", &[])
+    }
+
+    /// `group` and `top` are YAML lines added to the host group and to
+    /// `config:`; `env` is set for the daemon.
+    fn start_with(group: &str, top: &str, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("api.sock");
         let cfg = dir.path().join("dicer.yaml");
         std::fs::write(
             &cfg,
             format!(
-                "config:\n  host_groups:\n    - name: sbox\n      count: 0\n      vcpu: 2\n      ram_gb: 2\n  api:\n    socket: {}\n",
+                "config:\n  host_groups:\n    - name: sbox\n{group}      vcpu: 2\n      ram_gb: 2\n{top}  api:\n    socket: {}\n",
                 sock.display()
             ),
         )
@@ -38,6 +44,7 @@ impl Daemon {
         let p = dir.path();
         let log = std::fs::File::create(p.join("daemon.log")).unwrap();
         let child = Command::new(BIN)
+            .envs(env.iter().copied())
             .arg("up")
             .arg("--runtime=local")
             .arg("--state-dir")
@@ -584,6 +591,76 @@ fn shell_bootstrap_and_exec_tty() {
 
     let out = d.cmd(&["vm", "exec", "tty", "-t", "--shell", "", "/no/such/prog"]);
     assert_eq!(out.status.code(), Some(127), "{out:?}");
+}
+
+/// Serves `/<user>.keys` for one user over plain HTTP; returns the base URL.
+fn keys_server(user: &'static str, body: &'static str) -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let found = req.starts_with(&format!("GET /{user}.keys "));
+            let (status, body) = if found {
+                ("200 OK", body)
+            } else {
+                ("404 Not Found", "")
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    base
+}
+
+fn record_keys(d: &Daemon, host: &str) -> Vec<String> {
+    let state: serde_json::Value =
+        serde_json::from_str(&read(&d.path().join("state/state.json"))).unwrap();
+    serde_json::from_value(state["nodes"][host]["ssh_keys"].clone()).unwrap()
+}
+
+#[test]
+fn github_keys_and_ephemeral_count_vms() {
+    let base = keys_server("alice", "ssh-ed25519 AAAA1\nssh-ed25519 CFG\n");
+    let d = Daemon::start_with(
+        "      count: 1\n      persistent: false\n",
+        "  github_user: nobody\n  ssh_keys: [\"ssh-ed25519 CFG me@host\"]\n",
+        &[("DICER_GITHUB_URL", &base)],
+    );
+    // The count VM honours `persistent: false`; the unknown github_user
+    // is skipped.
+    let vm = &d.json(&["vm", "list", "--json"])[0];
+    assert_eq!(vm["hostname"], "sbox-1");
+    assert_eq!(vm["persistent"], serde_json::Value::Null);
+    assert_eq!(record_keys(&d, "sbox-1"), vec!["ssh-ed25519 CFG me@host"]);
+
+    let v = d.json(&[
+        "vm",
+        "add",
+        "sbox",
+        "--import-user",
+        "alice",
+        "--ssh-key",
+        "ssh-ed25519 AAAA1 dup",
+        "--json",
+    ]);
+    let host = v["hostname"].as_str().unwrap();
+    assert_eq!(
+        record_keys(&d, host),
+        vec!["ssh-ed25519 CFG me@host", "ssh-ed25519 AAAA1 dup",]
+    );
+    let out = d.cmd(&["vm", "add", "sbox", "--import-user", "a/b"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("invalid import_user"),
+        "{out:?}"
+    );
 }
 
 #[test]
