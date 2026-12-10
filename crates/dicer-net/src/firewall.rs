@@ -303,6 +303,27 @@ pub fn vm_ruleset(spec: &NetworkSpec, tap: &str, lease: &Lease) -> Nftables<'sta
     )
 }
 
+/// The chains in `chains` (names in the `dicer` table) that belong to the
+/// group: its NAT chain and the policy chains of TAPs named with
+/// `tap_prefix`.
+pub fn group_chains(group: &str, tap_prefix: &str, chains: &[String]) -> Vec<String> {
+    let nat = nat_chain_name(group);
+    chains
+        .iter()
+        .filter(|c| {
+            **c == nat
+                || c.strip_prefix("vm-")
+                    .is_some_and(|tap| crate::is_tap_name(tap_prefix, tap))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Deletes the chain `name` from the `dicer` table, if it is there.
+pub fn chain_teardown(name: &str) -> Nftables<'static> {
+    delete_chain(name.to_string())
+}
+
 pub fn vm_teardown(tap: &str) -> Nftables<'static> {
     delete_chain(vm_chain_name(tap))
 }
@@ -505,5 +526,19 @@ mod tests {
         let text = serde_json::to_string(&n).unwrap();
         let back: Nftables = serde_json::from_str(&text).unwrap();
         assert_eq!(back, n);
+    }
+
+    #[test]
+    fn picks_the_groups_chains() {
+        let chains: Vec<String> = [
+            "nat-adm", "nat-sbox", "vm-adm1", "vm-adm12", "vm-sbox1", "vm-admx",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            group_chains("adm", "adm", &chains),
+            vec!["nat-adm", "vm-adm1", "vm-adm12"]
+        );
+        assert_eq!(group_chains("other", "o", &chains), Vec::<String>::new());
     }
 }

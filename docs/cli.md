@@ -32,7 +32,15 @@ Top level:
 - `dicer cp`, `dicer shell`, `dicer bg ...`, `dicer relaunch`, `dicer ready`:
   shortcuts for the `vm` subcommands of the same name.
 - `dicer secret create|list|update|remove`.
-- `dicer up CONFIG`: run the daemon (see docs/running.md).
+- `dicer up CONFIG [--force]`: run the daemon (see docs/running.md and
+  "up --force" below).
+- `dicer new HOSTGROUP`: print a config file (see "new" below).
+- `dicer service generate [CONFIG]`: print or install a systemd unit.
+- `dicer image list|remove|wipe` and `dicer disk list|export`: host-side
+  admin commands that talk to containerd directly (see "image and disk").
+
+`new`, `service`, `image`, `disk` and `vm route` work without a running
+daemon; `disk` asks the daemon about VM states when it can reach it.
 
 `dicer vm` (alias `dicer v`):
 
@@ -142,6 +150,104 @@ guest under /run/slicer/secrets. `secret list -v` shows size, permissions and
 ownership. `secret update NAME` needs a new value; ownership not given on the
 command line is kept.
 
+## new
+
+`dicer new HOSTGROUP > dicer.yaml` prints a config in the slicer.yaml format
+with one host group. The output is checked with the same parser `dicer up`
+uses before it is printed. Flags:
+
+- `--count N` (default 1; 0 creates VMs only through the API), `--cpu N`
+  (alias `--vcpu`, default 2), `--ram N` in GiB (default 4),
+  `--persistent[=true|false]` (default false).
+- `--net bridge|isolated|macvtap` (default bridge).
+- Bridge mode: the bridge is `br<group>0` and the TAP prefix is the group
+  name, both cut to fit Linux's 15-character interface names. `--cidr`
+  gives the subnet; its first address becomes the gateway (default
+  192.168.137.0/24, so gateway 192.168.137.1/24). An address that is not
+  the network address is used as the gateway itself. `--range first-last`
+  and `--address IP` (repeatable) limit which addresses VMs get.
+- Isolated mode: `--isolated-range CIDR` picks the block VMs' /30s come
+  from instead of one derived from the group name. `--cidr` is rejected.
+- Macvtap mode: `mode: macvtap` is written, with `--parent IFACE`, `--cidr`
+  (the LAN gateway, e.g. 192.168.1.1/24), `--range` and `--address` when
+  given. The daemon does not support macvtap yet, so a warning is printed.
+- `--allow CIDR` and `--drop CIDR` (repeatable): egress rules. Ports are not
+  supported.
+- `--tap-prefix P`: TAP device prefix (at most 14 characters).
+- `--image REF`: root filesystem image. The default is
+  ghcr.io/dicervm/dicer-systemd:6.1-x86_64-latest, or the -aarch64- tag on
+  arm64 hosts.
+- `--api-port` (default 8080), `--api-bind` (default 127.0.0.1, or a socket
+  path), `--socket PATH` (writes `api.socket`), `--api-auth[=false]`.
+  Authentication defaults to on for TCP and off for a Unix socket.
+- `--ssh-key KEY` (repeatable): a public key, or a path to a .pub file.
+  `--find-ssh-keys[=false]` (default true) adds every key in ~/.ssh/*.pub.
+  `--github USER` (alias `--import-user`) sets `github_user`.
+- `--userdata-file FILE`: the file's contents are written as the group's
+  `userdata`, so the config does not depend on the file afterwards.
+- `--graceful-shutdown=false` writes `graceful_shutdown: false`.
+  `--shutdown-timeout 90s` writes `shutdown_timeout`.
+
+`--storage` other than devmapper, `--storage-size`, `--min` and `--ca` are
+rejected with an error: DicerVM always keeps disks in containerd's devmapper
+snapshotter and has no minimal image or CA support.
+
+## service generate
+
+`dicer service generate [CONFIG]` (default dicer.yaml) prints a systemd unit
+that runs `dicer up CONFIG` with absolute paths for the binary and the
+config. Flags: `--name` (default dicer), `--user` (default root; another
+user runs dicer through `sudo -E` and needs passwordless sudo),
+`--working-directory` (default the current directory), `--timeout-stop-sec`
+(default 120). Arguments after `--` are added to `dicer up`, for example
+`-- --force` or `-- --state-dir /var/lib/dicer2`.
+
+The unit starts after network-online.target and containerd.service. When
+dicer-thinpool.service exists (from `scripts/setup-devmapper.sh --service`)
+it also starts after and requires that unit. `KillMode=mixed` lets the
+daemon shut its VMs down before systemd kills what is left.
+
+With `--install` (as root), the unit is written to
+/etc/systemd/system/NAME.service, systemd is reloaded, and the service is
+enabled and (re)started. An existing unit is only replaced with `--force`.
+
+## image and disk
+
+These commands talk to containerd in the `dicer` namespace directly and need
+root.
+
+- `image list [--json]`: each image with its digest, compressed size,
+  whether it is unpacked into devmapper, and which VM disks and commits are
+  built on it.
+- `image remove IMAGE... [--force]`: removes images and lets containerd
+  collect their content and snapshots. An image that disks or commits are
+  built on (or that cannot be inspected) is only removed with `--force`;
+  the disks keep working because their leases hold the snapshots, and the
+  daemon pulls the image again when it needs it.
+- `image wipe [--dry-run]`: removes every image nothing is built on and
+  lists the ones it kept.
+- `disk list [--json]`: VM root disks with the VM's state (from the daemon,
+  when reachable), the snapshot key, device size, space used, the
+  devmapper device and the image or commit the disk was made from.
+- `disk export VM [--output FILE] [--force]`: copies the VM's root disk to
+  a raw image file (default HOSTNAME.img). All-zero blocks are left as
+  holes, so the file is sparse. The VM must be stopped: the daemon is
+  asked, and when it cannot be reached the export is refused unless
+  `--force` is given. `--force` also exports a running VM's disk, which may
+  be inconsistent.
+
+## up --force
+
+`dicer up --force` cleans up after a daemon that did not exit cleanly before
+starting. It refuses when something already answers on the config's API
+address. It then kills Firecracker processes left in the run directory's
+`vms/*` directories (only those whose command line names that directory's
+API socket), and for every host group removes TAP devices named with the
+group's TAP prefix (in bridge mode only TAPs on the group's bridge or on no
+bridge), isolated-mode veth ends and `dicer-<tap>` namespaces, the group's
+nftables chains in the `dicer` table, and the bridge. The daemon recreates
+what it needs when it starts.
+
 ## Differences from slicer
 
 - `vm fork` sets the friendly name with a tag update after the fork, because
@@ -152,5 +258,12 @@ command line is kept.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
 - `workspace`, `worktree`, `proxy`, the agent launchers (`claude`, `codex`,
-  `opencode`, `amp`, `copilot`, `pi`), `new`, `service`, `image`, `disk`,
-  `update` and `activate` print a "not implemented yet" error.
+  `opencode`, `amp`, `copilot`, `pi`), `update` and `activate` print a "not
+  implemented yet" error.
+- `new` has no `--storage`, `--storage-size`, `--min` or `--ca`, inlines
+  `--userdata-file`, and defaults the TAP prefix to the group name.
+- `service generate` has no `--license-file` or `--suspend-on-shutdown`, and
+  passes extra `dicer up` arguments given after `--`.
+- `image` and `disk` work on containerd images and devmapper snapshots, as
+  DicerVM has no image-file storage; `image wipe` keeps images that disks
+  or commits are built on.

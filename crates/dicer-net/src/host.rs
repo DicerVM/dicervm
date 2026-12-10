@@ -351,6 +351,141 @@ impl HostNetwork {
     }
 }
 
+/// What [`HostNetwork::cleanup_stale_group`] removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaleCleanup {
+    /// TAP devices and host-side veth ends.
+    pub links: Vec<String>,
+    /// Network namespaces of isolated VMs.
+    pub namespaces: Vec<String>,
+    /// nftables chains in the `dicer` table.
+    pub chains: Vec<String>,
+    /// The group's bridge, when it existed.
+    pub bridge: Option<String>,
+}
+
+impl StaleCleanup {
+    pub fn is_empty(&self) -> bool {
+        self.links.is_empty()
+            && self.namespaces.is_empty()
+            && self.chains.is_empty()
+            && self.bridge.is_none()
+    }
+}
+
+/// Names of the chains in the `dicer` table; empty when there is no table.
+async fn dicer_chains() -> Result<Vec<String>> {
+    use nftables::schema::{NfListObject, NfObject};
+    let ruleset = match nftables::helper::get_current_ruleset_with_args_async(
+        nftables::helper::DEFAULT_NFT,
+        &["list", "chains", "ip"],
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return Err(e).context("listing nftables chains (is `nft` installed?)"),
+    };
+    Ok(ruleset
+        .objects
+        .iter()
+        .filter_map(|o| match o {
+            NfObject::ListObject(NfListObject::Chain(c)) if c.table == firewall::TABLE => {
+                Some(c.name.to_string())
+            }
+            _ => None,
+        })
+        .collect())
+}
+
+impl HostNetwork {
+    /// Removes what an unclean exit may have left of the group: TAP devices
+    /// (bridge mode: TUN devices named like the group's TAPs that are on the
+    /// group's bridge or on no bridge; isolated mode: veth host ends and
+    /// `dicer-<tap>` namespaces), the policy and NAT chains, and the bridge.
+    ///
+    /// Only for daemon start-up: it also removes what a running daemon for
+    /// the same group would be using. Firecracker processes holding the
+    /// TAPs should be killed first.
+    pub async fn cleanup_stale_group(&self, spec: &NetworkSpec) -> Result<StaleCleanup> {
+        use rtnetlink::packet_route::link::{InfoKind, LinkAttribute, LinkInfo};
+        let h = &self.handle;
+        let mut done = StaleCleanup::default();
+        let bridge_idx = match spec.mode {
+            Mode::Bridge => link_index(h, &spec.bridge).await?,
+            Mode::Isolated => None,
+        };
+        let mut links = Vec::new();
+        let mut stream = h.link().get().execute();
+        while let Some(msg) = stream.try_next().await.context("listing links")? {
+            let mut name = None;
+            let mut kind = None;
+            let mut controller = None;
+            for a in &msg.attributes {
+                match a {
+                    LinkAttribute::IfName(n) => name = Some(n.clone()),
+                    LinkAttribute::Controller(c) => controller = Some(*c),
+                    LinkAttribute::LinkInfo(infos) => {
+                        for i in infos {
+                            if let LinkInfo::Kind(k) = i {
+                                kind = Some(k.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let Some(name) = name else { continue };
+            if !crate::is_tap_name(&spec.tap_prefix, &name) {
+                continue;
+            }
+            let ours = match spec.mode {
+                Mode::Bridge => {
+                    kind == Some(InfoKind::Tun)
+                        && (controller.is_none() || controller == bridge_idx)
+                }
+                Mode::Isolated => kind == Some(InfoKind::Veth),
+            };
+            if ours {
+                links.push(name);
+            }
+        }
+        for name in links {
+            delete_link(h, &name).await?;
+            if spec.mode == Mode::Isolated {
+                delete_link(h, &veth_peer_tmp_name(&name)).await?;
+            }
+            done.links.push(name);
+        }
+        if spec.mode == Mode::Isolated
+            && let Ok(dir) = std::fs::read_dir(netns::NETNS_DIR)
+        {
+            let mut names: Vec<String> = dir
+                .filter_map(|e| e.ok())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| {
+                    n.strip_prefix("dicer-")
+                        .is_some_and(|tap| crate::is_tap_name(&spec.tap_prefix, tap))
+                })
+                .collect();
+            names.sort();
+            for n in names {
+                netns::delete(&n).await?;
+                done.namespaces.push(n);
+            }
+        }
+        let chains = firewall::group_chains(&spec.group, &spec.tap_prefix, &dicer_chains().await?);
+        for c in chains {
+            apply_nft(&firewall::chain_teardown(&c)).await?;
+            done.chains.push(c);
+        }
+        if bridge_idx.is_some() {
+            delete_link(h, &spec.bridge).await?;
+            done.bridge = Some(spec.bridge.clone());
+        }
+        Ok(done)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

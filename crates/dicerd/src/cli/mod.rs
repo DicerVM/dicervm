@@ -4,12 +4,17 @@
 pub mod client;
 mod commit;
 mod cp;
+mod disk;
 mod exec;
 mod forward;
+mod image;
+mod new;
 mod output;
 mod route;
 mod secret;
+mod service;
 mod shell;
+pub mod up;
 mod vm;
 
 use clap::{Args, Subcommand};
@@ -61,14 +66,17 @@ pub enum Command {
     Copilot(Rest),
     /// Not implemented yet.
     Pi(Rest),
-    /// Not implemented yet.
-    New(Rest),
-    /// Not implemented yet.
-    Service(Rest),
-    /// Not implemented yet.
-    Image(Rest),
-    /// Not implemented yet.
-    Disk(Rest),
+    /// Print a daemon config for a new host group.
+    New(new::NewArgs),
+    /// Run the daemon as a systemd service.
+    #[command(subcommand)]
+    Service(service::ServiceCmd),
+    /// Manage the images VMs are made from (talks to containerd; needs root).
+    #[command(subcommand, visible_alias = "images")]
+    Image(image::ImageCmd),
+    /// Inspect and export VM root disks (talks to containerd; needs root).
+    #[command(subcommand, visible_alias = "disks")]
+    Disk(disk::DiskCmd),
     /// Not implemented yet.
     Update(Rest),
     /// Not implemented yet.
@@ -198,14 +206,17 @@ async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Amp(_) => return not_implemented("amp"),
         Command::Copilot(_) => return not_implemented("copilot"),
         Command::Pi(_) => return not_implemented("pi"),
-        Command::New(_) => return not_implemented("new"),
-        Command::Service(_) => return not_implemented("service"),
-        Command::Image(_) => return not_implemented("image"),
-        Command::Disk(_) => return not_implemented("disk"),
         Command::Update(_) => return not_implemented("update"),
         Command::Activate(_) => return not_implemented("activate"),
         _ => {}
     }
+    let cmd = match cmd {
+        Command::New(a) => return new::run(&a),
+        Command::Service(a) => return service::run(&a),
+        Command::Image(a) => return image::run(a).await,
+        Command::Disk(a) => return disk::run(&conn, a).await,
+        cmd => cmd,
+    };
     let c = Client::from_args(&conn)?;
     match cmd {
         Command::Info(a) => vm::info(&c, a.json).await,

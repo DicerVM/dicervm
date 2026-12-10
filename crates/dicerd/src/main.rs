@@ -59,6 +59,10 @@ enum Cmd {
             default_value = "/run/containerd/containerd.sock"
         )]
         containerd: PathBuf,
+        /// Before starting, kill VMMs left in the run directory and remove the
+        /// host groups' bridges, TAPs and nftables chains left by an unclean exit.
+        #[arg(long)]
+        force: bool,
     },
     #[command(flatten)]
     Client(cli::Command),
@@ -88,6 +92,7 @@ fn main() -> anyhow::Result<()> {
         log_dir,
         firecracker,
         containerd,
+        force,
     } = cmd
     else {
         unreachable!()
@@ -103,6 +108,14 @@ fn main() -> anyhow::Result<()> {
             std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
         }
         let firecracker = which(&firecracker);
+        if force {
+            match runtime {
+                RuntimeKind::Firecracker => cli::up::force_cleanup(&cfg, &paths).await?,
+                RuntimeKind::Local => {
+                    tracing::info!("--force has nothing to clean up for --runtime local")
+                }
+            }
+        }
         let rt: Arc<dyn Runtime> = match runtime {
             RuntimeKind::Firecracker => Arc::new(
                 FirecrackerRuntime::new(cfg.clone(), paths.clone(), firecracker, containerd)

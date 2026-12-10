@@ -50,6 +50,19 @@ pub fn tap_name(prefix: &str, index: u32) -> String {
     format!("{}{idx}", &prefix[..cut])
 }
 
+/// Whether `name` is a name [`tap_name`] gives for `prefix` and some index.
+pub fn is_tap_name(prefix: &str, name: &str) -> bool {
+    let digits = name.len() - name.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    // The prefix may itself end in digits, so try every split.
+    (1..=digits).any(|n| {
+        let idx = &name[name.len() - n..];
+        (idx == "0" || !idx.starts_with('0'))
+            && idx
+                .parse::<u32>()
+                .is_ok_and(|i| tap_name(prefix, i) == name)
+    })
+}
+
 /// The guest kernel's `ip=` argument for static configuration without DHCP:
 /// `ip=<client>::<gateway>:<netmask>:<hostname>:<device>:off`.
 pub fn kernel_ip_arg(lease: &Lease, hostname: &str, device: &str) -> String {
@@ -128,6 +141,22 @@ mod tests {
         for i in [0, 9, 10, 99, 1000, 65535, u32::MAX] {
             assert!(tap_name("a-very-long-prefix", i).len() <= IFNAMSIZ_MAX);
         }
+    }
+
+    #[test]
+    fn recognises_tap_names() {
+        assert!(is_tap_name("sbox", "sbox1"));
+        assert!(is_tap_name("sbox", "sbox0"));
+        assert!(is_tap_name("sbox", "sbox123"));
+        assert!(is_tap_name("adm1", "adm12"));
+        assert!(is_tap_name("abcdefghijklmn", "abcdefghijklm12"));
+        assert!(!is_tap_name("sbox", "sbox"));
+        assert!(!is_tap_name("sbox", "sbox01"));
+        assert!(!is_tap_name("sbox", "sboxa1"));
+        assert!(!is_tap_name("sbox", "sbo1"));
+        assert!(!is_tap_name("sbox", "brsbox0"));
+        assert!(!is_tap_name("a", "ab1"));
+        assert!(!is_tap_name("sbox", "sbox99999999999"));
     }
 
     #[test]
