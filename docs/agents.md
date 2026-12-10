@@ -19,7 +19,8 @@ The optional argument picks what happens:
   `~/NAME`. Patterns in `.dicerignore` (or `.slicerignore`) at its root are
   left out; the syntax is that of `.gitignore` without `!` negation.
 - `--worktree [PATH]` (`--wt`): push a git worktree with a self-contained
-  `.git` instead of copying files (needs `dicer wt`).
+  `.git` instead of copying files, as `dicer wt push` does, and start the
+  agent in it. `dicer wt pull VM .` brings its commits back.
 - Anything else is taken as an existing VM, by hostname or name: wait for
   it and attach again, e.g. `dicer codex codex-1`.
 

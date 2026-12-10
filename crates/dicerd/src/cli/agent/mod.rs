@@ -17,7 +17,7 @@ use super::{
     Rest,
     client::{Client, seg},
     cp::{self, CpArgs},
-    vm,
+    vm, wt,
 };
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
@@ -136,23 +136,15 @@ impl WorkspaceSub {
     }
 }
 
-/// Result of pushing a git worktree into a VM (`dicer wt`).
-pub struct WorktreePushed {
-    pub vm_path: String,
-    pub branch: String,
-}
-
-/// Whether `--worktree` can be used in this build.
-const WORKTREE_AVAILABLE: bool = false;
-
-/// `--worktree`: push the git worktree at `path` into the VM. Wired to
-/// `dicer wt` (`super::wt::push_into`) when that lands; flip
-/// [`WORKTREE_AVAILABLE`] with it.
-async fn push_worktree(_c: &Client, _host: &str, path: &Path) -> anyhow::Result<WorktreePushed> {
-    bail!(
-        "--worktree needs `dicer wt`, which is not in this build yet ({})",
-        path.display()
-    )
+/// `--worktree`: push the git worktree at `path` into the VM with
+/// `dicer wt`, which also tags the VM so `dicer wt pull` finds it.
+async fn push_worktree(c: &Client, host: &str, path: &Path) -> anyhow::Result<wt::PushResult> {
+    let opts = wt::PushOpts {
+        path: path.to_path_buf(),
+        depth: None,
+        force: false,
+    };
+    wt::push_into(c, host, &opts).await
 }
 
 enum Mode {
@@ -226,8 +218,19 @@ pub async fn run(c: &Client, spec: &Spec, a: &AgentArgs) -> anyhow::Result<i32> 
     if let Mode::Reattach(r) = &mode {
         return reattach(c, spec, a, r, timeout).await;
     }
-    if matches!(mode, Mode::Worktree(_)) && !WORKTREE_AVAILABLE {
-        push_worktree(c, "", a.worktree.as_deref().unwrap_or(Path::new("."))).await?;
+    if let Mode::Worktree(p) = &mode {
+        // Fail before creating a VM.
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(p)
+            .args(["rev-parse", "--show-toplevel"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            bail!("{} is not in a git worktree", p.display());
+        }
     }
     if let Mode::Copy(dir) = &mode {
         let abs = std::fs::canonicalize(dir)?;

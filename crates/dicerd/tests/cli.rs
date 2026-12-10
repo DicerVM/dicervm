@@ -624,3 +624,345 @@ fn lifecycle_and_unimplemented() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not implemented"));
 }
+
+/// A sandbox for `dicer wt` tests: a fake host home, a git config with an
+/// identity and no signing, and a guest root for pushed worktrees (the
+/// `local` runtime shares the host's filesystem).
+struct WtEnv {
+    home: PathBuf,
+    guest: PathBuf,
+    gitconfig: PathBuf,
+}
+
+impl WtEnv {
+    fn new(d: &Daemon) -> Self {
+        let home = d.path().join("home");
+        let guest = d.path().join("guest");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&guest).unwrap();
+        let gitconfig = d.path().join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[user]\n\tname = Host User\n\temail = host@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+        WtEnv {
+            home: std::fs::canonicalize(home).unwrap(),
+            guest: std::fs::canonicalize(guest).unwrap(),
+            gitconfig,
+        }
+    }
+
+    fn env(&self, c: &mut Command) {
+        c.env("HOME", &self.home)
+            .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("DICER_WT_ROOT", &self.guest);
+    }
+
+    /// Run `dicer` from `cwd`.
+    fn dicer(&self, d: &Daemon, cwd: &Path, args: &[&str]) -> Output {
+        let mut c = d.command(args);
+        c.current_dir(cwd);
+        self.env(&mut c);
+        c.output().unwrap()
+    }
+
+    fn dicer_ok(&self, d: &Daemon, cwd: &Path, args: &[&str]) -> String {
+        let out = self.dicer(d, cwd, args);
+        assert!(
+            out.status.success(),
+            "dicer {args:?} failed: {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let mut c = Command::new("git");
+        c.arg("-C").arg(dir).args(args);
+        self.env(&mut c);
+        let out = c.output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A shell command in the VM, in `cwd`, ignoring the real user's git config.
+    fn vm_sh(&self, d: &Daemon, vm: &str, cwd: &str, script: &str) -> String {
+        d.ok(&[
+            "vm",
+            "exec",
+            vm,
+            "--cwd",
+            cwd,
+            "--env",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "--env",
+            "GIT_CONFIG_NOSYSTEM=1",
+            "--",
+            script,
+        ])
+    }
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap()
+}
+
+#[test]
+fn wt_push_and_pull_a_repo() {
+    let d = Daemon::start();
+    let w = WtEnv::new(&d);
+    let host = d.add("wt");
+    let repo = w.home.join("src/proj");
+    std::fs::create_dir_all(&repo).unwrap();
+    w.git(&repo, &["init", "-q"]);
+    std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(repo.join("run.sh"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        repo.join("run.sh"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    w.git(&repo, &["add", "-A"]);
+    w.git(&repo, &["commit", "-qm", "first"]);
+    w.git(
+        &repo,
+        &["remote", "add", "origin", "git@github.com:owner/proj.git"],
+    );
+    // Uncommitted, untracked, ignored and .dicerignore'd files.
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+    std::fs::write(repo.join("debug.log"), "log\n").unwrap();
+    std::fs::write(repo.join(".dicerignore"), "secret.env\n").unwrap();
+    std::fs::write(repo.join("secret.env"), "TOKEN=x\n").unwrap();
+    std::os::unix::fs::symlink("a.txt", repo.join("link")).unwrap();
+
+    let out = w.dicer_ok(&d, &repo, &["wt", "push", "wt", "."]);
+    assert!(out.contains("Pushed main"), "{out}");
+    let vm_path = w.guest.join("src/proj");
+    let vm = path_str(&vm_path);
+    assert!(out.contains(vm), "{out}");
+
+    // A self-contained repository with the working tree as on the host.
+    assert!(vm_path.join(".git").is_dir());
+    assert_eq!(read(&vm_path.join("a.txt")), "one\ntwo\n");
+    assert_eq!(read(&vm_path.join("new.txt")), "new\n");
+    assert!(!vm_path.join("debug.log").exists());
+    assert!(!vm_path.join("secret.env").exists());
+    assert_eq!(
+        std::fs::read_link(vm_path.join("link")).unwrap(),
+        Path::new("a.txt")
+    );
+    let mode = std::fs::metadata(vm_path.join("run.sh")).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o111,
+        0o111
+    );
+    assert_eq!(
+        std::fs::read_dir(vm_path.join(".git/hooks"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let status = w.vm_sh(&d, "wt", vm, "git status --porcelain");
+    assert!(status.contains(" M a.txt"), "{status}");
+    assert!(status.contains("?? new.txt"), "{status}");
+    assert!(!status.contains("run.sh"), "{status}");
+    assert_eq!(
+        w.vm_sh(&d, "wt", vm, "git remote get-url origin").trim(),
+        "https://github.com/owner/proj.git"
+    );
+    assert_eq!(
+        w.vm_sh(&d, "wt", vm, "git config user.email").trim(),
+        "host@example.com"
+    );
+
+    // A second push needs --force.
+    let again = w.dicer(&d, &repo, &["wt", "push", "wt", "."]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+    w.dicer_ok(&d, &repo, &["wt", "push", "wt", ".", "--force"]);
+
+    // `wt list` marks the VM for the current directory.
+    let list = w.dicer_ok(&d, &repo, &["wt", "list"]);
+    let line = list.lines().find(|l| l.contains(&host)).unwrap();
+    assert!(line.starts_with('*'), "{list}");
+    assert!(line.contains("proj") && line.contains("main"), "{list}");
+    let list = w.dicer_ok(&d, &repo, &["wt", "list", "--tag", "nope=1"]);
+    assert!(!list.contains(&host), "{list}");
+
+    // Work in the VM: commit, then leave uncommitted changes.
+    w.vm_sh(
+        &d,
+        "wt",
+        vm,
+        "echo three >> a.txt && git add -A && git commit -qm 'from vm' && echo vm > vm.txt && rm new.txt",
+    );
+    let vm_head = w
+        .vm_sh(&d, "wt", vm, "git rev-parse HEAD")
+        .trim()
+        .to_string();
+
+    // A host edit since the push blocks the pull.
+    std::fs::write(repo.join("a.txt"), "edited on host\n").unwrap();
+    let out = w.dicer(&d, &repo, &["wt", "pull", "wt", "."]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("changed since it was pushed"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(repo.join("a.txt"), "one\ntwo\n").unwrap();
+
+    let out = w.dicer_ok(&d, &repo, &["wt", "pull", "wt", ".", "-v"]);
+    assert!(out.contains("Fast-forwarded main"), "{out}");
+    assert!(out.contains("from vm"), "{out}");
+    assert_eq!(w.git(&repo, &["rev-parse", "HEAD"]), vm_head);
+    assert_eq!(
+        w.git(&repo, &["rev-parse", &format!("refs/dicer/{host}/main")]),
+        vm_head
+    );
+    assert_eq!(read(&repo.join("a.txt")), "one\ntwo\nthree\n");
+    assert_eq!(read(&repo.join("vm.txt")), "vm\n");
+    assert!(!repo.join("new.txt").exists());
+    assert!(repo.join("debug.log").exists());
+    assert!(repo.join("secret.env").exists());
+    let host_status = w.git(&repo, &["status", "--porcelain"]);
+    assert!(host_status.contains("D new.txt"), "{host_status}");
+    assert!(host_status.contains("?? vm.txt"), "{host_status}");
+
+    // Nothing new: the pull is a no-op, even though the tree is dirty.
+    let out = w.dicer_ok(&d, &repo, &["wt", "pull", "wt", "."]);
+    assert!(out.contains("No new commits"), "{out}");
+    assert!(out.contains("0 updated, 0 removed"), "{out}");
+
+    // --launch creates a VM, tagged, and pushes into it.
+    let mut c = d.command(&["wt", "push", "--launch", "--rm", "--tag", "role=wt", "."]);
+    c.current_dir(&repo);
+    w.env(&mut c);
+    let other_root = d.path().join("guest2");
+    c.env("DICER_WT_ROOT", &other_root);
+    let out = c.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("Launched VM sbox-"), "{out}");
+    assert!(other_root.join("src/proj/.git").is_dir());
+    let list = w.dicer_ok(&d, &repo, &["wt", "list", "--tag", "role=wt"]);
+    assert_eq!(list.lines().count(), 3, "{list}");
+}
+
+#[test]
+fn wt_linked_worktree_no_files_and_divergence() {
+    let d = Daemon::start();
+    let w = WtEnv::new(&d);
+    let host = d.add("lw");
+    let main = w.home.join("src/repo");
+    std::fs::create_dir_all(&main).unwrap();
+    w.git(&main, &["init", "-q"]);
+    for i in 1..=3 {
+        std::fs::write(main.join("m.txt"), format!("{i}\n")).unwrap();
+        w.git(&main, &["add", "-A"]);
+        w.git(&main, &["commit", "-qm", &format!("c{i}")]);
+    }
+    let feat = w.home.join("src/repo-feat");
+    w.git(
+        &main,
+        &["worktree", "add", "-q", "-b", "feat", path_str(&feat)],
+    );
+    assert!(feat.join(".git").is_file());
+    std::fs::write(feat.join("m.txt"), "dirty\n").unwrap();
+
+    w.dicer_ok(
+        &d,
+        &feat,
+        &["wt", "push", "lw", path_str(&feat), "--depth", "1"],
+    );
+    let vm_path = w.guest.join("src/repo-feat");
+    let vm = path_str(&vm_path);
+    assert!(vm_path.join(".git").is_dir());
+    assert_eq!(
+        w.vm_sh(&d, "lw", vm, "git rev-parse --is-shallow-repository")
+            .trim(),
+        "true"
+    );
+    assert_eq!(
+        w.vm_sh(&d, "lw", vm, "git rev-list --count HEAD").trim(),
+        "1"
+    );
+    assert_eq!(
+        w.vm_sh(&d, "lw", vm, "git branch --show-current").trim(),
+        "feat"
+    );
+    assert!(
+        w.vm_sh(&d, "lw", vm, "git status --porcelain")
+            .contains(" M m.txt")
+    );
+
+    // --no-files: commits come back, the VM's uncommitted files do not.
+    w.vm_sh(
+        &d,
+        "lw",
+        vm,
+        "echo c > c.txt && git add c.txt && git commit -qm 'vm c' && echo x > only-vm.txt",
+    );
+    // The VM is found from the worktree path alone.
+    let out = w.dicer_ok(&d, &feat, &["wt", "pull", "--no-files", path_str(&feat)]);
+    assert!(out.contains("Fast-forwarded feat"), "{out}");
+    assert_eq!(read(&feat.join("c.txt")), "c\n");
+    assert_eq!(read(&feat.join("m.txt")), "dirty\n");
+    assert!(!feat.join("only-vm.txt").exists());
+    assert_eq!(w.git(&feat, &["log", "-1", "--format=%s"]), "vm c");
+
+    // Both sides commit: no fast-forward.
+    w.git(&feat, &["commit", "-qam", "host side"]);
+    let host_head = w.git(&feat, &["rev-parse", "HEAD"]);
+    w.vm_sh(
+        &d,
+        "lw",
+        vm,
+        "echo d > d.txt && git add d.txt && git commit -qm 'vm d'",
+    );
+    let vm_head = w
+        .vm_sh(&d, "lw", vm, "git rev-parse HEAD")
+        .trim()
+        .to_string();
+    let out = w.dicer(&d, &feat, &["wt", "pull", "lw", "."]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("fast-forwarded"));
+
+    // --no-merge imports the commits only.
+    w.dicer_ok(&d, &feat, &["wt", "pull", "lw", ".", "--no-merge"]);
+    assert_eq!(w.git(&feat, &["rev-parse", "HEAD"]), host_head);
+    assert_eq!(
+        w.git(&feat, &["rev-parse", &format!("refs/dicer/{host}/feat")]),
+        vm_head
+    );
+
+    // --force resets to the VM's branch and keeps the old head.
+    let out = w.dicer_ok(&d, &feat, &["wt", "pull", "lw", ".", "--force"]);
+    assert!(out.contains("Reset feat"), "{out}");
+    assert_eq!(w.git(&feat, &["rev-parse", "HEAD"]), vm_head);
+    assert_eq!(
+        w.git(
+            &feat,
+            &["rev-parse", &format!("refs/dicer/{host}/previous-head")]
+        ),
+        host_head
+    );
+    assert_eq!(read(&feat.join("only-vm.txt")), "x\n");
+    assert_eq!(read(&feat.join("d.txt")), "d\n");
+    // The main worktree is untouched.
+    assert_eq!(w.git(&main, &["branch", "--show-current"]), "main");
+    assert_eq!(read(&main.join("m.txt")), "3\n");
+}

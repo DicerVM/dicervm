@@ -498,3 +498,45 @@ fn copy_credentials_without_proxy() {
     assert!(String::from_utf8_lossy(&up.stderr).contains("not implemented"));
     assert_eq!(e.json(&["ls", "--json"]).as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn workspace_with_a_worktree() {
+    let e = Env::start(false);
+    e.git_identity();
+    let repo = e.host().join("src/repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("HOME", e.host())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README"), "hi\n").unwrap();
+    git(&["add", "README"]);
+    git(&["commit", "-q", "-m", "first commit"]);
+
+    // Not a repository: nothing is created.
+    let plain = e.host().join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let out = e.cmd(&["workspace", "--wt", plain.to_str().unwrap(), "--no-install"]);
+    assert!(!out.status.success());
+    assert_eq!(e.json(&["ls", "--json"]), json!([]));
+
+    let (out, err) = e.ok(&[
+        "workspace",
+        "--worktree",
+        repo.to_str().unwrap(),
+        "--rm",
+        "--no-install",
+        "--agent-cmd",
+        "echo pwd=$PWD; git log --oneline",
+    ]);
+    assert!(out.contains("first commit"), "{out}\n{err}");
+    assert_eq!(e.json(&["ls", "--json"]), json!([]));
+}

@@ -32,6 +32,8 @@ Top level:
 - `dicer cp`, `dicer shell`, `dicer bg ...`, `dicer relaunch`, `dicer ready`:
   shortcuts for the `vm` subcommands of the same name.
 - `dicer secret create|list|update|remove`.
+- `dicer worktree push|pull|list` (alias `dicer wt`): move a git worktree
+  into a VM and its commits back (see "worktree" below).
 - `dicer up CONFIG [--force]`: run the daemon (see docs/running.md and
   "up --force" below).
 - `dicer new HOSTGROUP`: print a config file (see "new" below).
@@ -176,6 +178,81 @@ code. `bg logs --follow --from-id N` resumes a stream. `bg kill` sends
 0 once the command has exited, whatever its exit code, and fails on timeout.
 `bg remove` frees the record of an exited command.
 
+## worktree
+
+`dicer wt push [VM] [PATH]` copies the git repository or linked worktree at
+PATH (default `.`) into a running VM with a `.git` directory of its own. A
+linked worktree's `.git` is a file pointing at the host repository, so
+copying it would break git in the VM. Instead the current branch is cloned
+into a staging directory on the host (`--depth N` keeps only N commits), and
+the clone is cleaned up before it is sent:
+
+- no hooks, and no remotes except `origin`, which points at the https form
+  of the branch's upstream remote (or of `origin`): `git@host:o/r.git` and
+  `ssh://` URLs are rewritten and credentials in URLs are dropped. Local
+  remotes are left out.
+- `user.name`, `user.email` and a few harmless settings (`core.autocrlf`,
+  `pull.rebase`, `push.default` and similar) are copied from the host;
+  credential helpers, URL rewrites and other config are not.
+  `commit.gpgsign` and `tag.gpgsign` are set to false, as the VM has no
+  signing keys.
+
+The working tree goes with it: tracked files (with uncommitted changes) and
+untracked files that `.gitignore` does not ignore. Untracked files matching
+`.dicerignore` (gitignore syntax, at the top of the worktree) stay on the
+host. Staged and unstaged changes both arrive as unstaged changes. Files
+are owned by the guest's default user. Submodule contents are not copied.
+
+The worktree lands at the same path under the guest's home as it has under
+the host's home (`~/src/app` goes to `/home/ubuntu/src/app`), or under the
+guest's home by its directory name when it is outside the host's home. The
+environment variable `DICER_WT_ROOT` replaces the guest's home in that rule.
+An existing directory there is only replaced with `--force`. When git is
+missing in the VM, it is installed as root with apt-get, apk or dnf.
+
+Push records the branch, the commit it starts from and the host's
+uncommitted state in `.git/dicer/worktree.json` in the VM, and tags the VM
+with `wt.repo`, `wt.branch`, `wt.base`, `wt.path`, `wt.hostpath` and
+`wt.client` (user@host).
+
+Without VM, `--launch` creates one first: `--hostgroup` (needed when the
+daemon has several groups), `--tag k=v` (repeatable), `--persistent`
+(default true) and `--rm`. If the push into a launched VM fails, the VM is
+deleted. Without VM and without `--launch`, `--tag` picks the one VM with
+those tags. With a single argument, it is the VM when a VM has that name,
+otherwise the path.
+
+`dicer wt pull [VM] [PATH]` brings the work back to the host worktree at
+PATH:
+
+1. It refuses when the host worktree has uncommitted changes that differ
+   from those it had at the push (or at the last pull), unless `--force`
+   is given. Do not edit the host worktree while a VM holds it.
+2. The VM's commits since the base are bundled with `git bundle`, copied
+   out and fetched into `refs/dicer/<vm>/<branch>`. No other host refs are
+   touched.
+3. The host branch is fast-forwarded to the VM's HEAD. When that is not
+   possible, pull stops and names the ref to merge by hand; `--force`
+   saves the host's HEAD as `refs/dicer/<vm>/previous-head` and resets the
+   branch to the VM's. `--no-merge` stops after step 2.
+4. The VM's working tree is copied over the host's: changed files are
+   written, files the VM deleted are removed, ignored files are left alone,
+   and the host index matches the new HEAD, so `git status` on the host
+   shows what it shows in the VM. `--no-files` skips this and moves the
+   branch with `git merge --ff-only` (or `git reset --hard` with `--force`)
+   instead.
+
+Without VM, pull uses the VM that holds the worktree at PATH pushed from
+this user and machine, or the one VM matching `--tag`. `--verbose` (`-v`)
+also prints the pulled commits and commands to review them. The host must
+be on the branch that was pushed.
+
+`dicer wt list [--tag k=v]` lists VMs with a pushed worktree, with their
+repository, branch, base commit and path in the VM. A `*` marks the VM that
+holds the worktree of the current directory.
+
+The VM needs GNU tar for pull, and git (installed by push when missing).
+
 ## secret
 
 `secret create NAME` takes the value from `--from-literal`, `--from-file` or
@@ -303,8 +380,14 @@ what it needs when it starts.
 - The agent launchers hand the agent's login to the egress proxy instead
   of copying credential files into the VM; `--copy-credentials` copies
   them as slicer does. See docs/agents.md for the other differences.
-- `worktree`, `workspace up|down|push|pull|status`, `update` and
-  `activate` print a "not implemented yet" error.
+- `worktree` keeps its metadata in `.git/dicer` and in `wt.*` tags, which
+  slicer does not document, so worktrees pushed by one cannot be pulled by
+  the other. It reads `.dicerignore` (untracked files only), refuses to
+  pull into a host worktree changed since the push unless `--force` is
+  given, brings staged changes in as unstaged ones, and installs git in
+  VMs that lack it.
+- `workspace up|down|push|pull|status`, `update` and `activate` print a
+  "not implemented yet" error.
 - `new` has no `--storage`, `--storage-size`, `--min` or `--ca`, inlines
   `--userdata-file`, and defaults the TAP prefix to the group name.
 - `service generate` has no `--license-file` or `--suspend-on-shutdown`, and

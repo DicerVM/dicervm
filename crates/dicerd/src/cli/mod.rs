@@ -19,6 +19,7 @@ mod service;
 mod shell;
 pub mod up;
 mod vm;
+pub mod wt;
 
 use clap::{Args, Subcommand};
 use client::{Client, ConnArgs};
@@ -55,9 +56,9 @@ pub enum Command {
     /// Launch a VM with a clean shell: copy a directory in, or reattach.
     #[command(visible_alias = "ws")]
     Workspace(agent::WorkspaceCmd),
-    /// Not implemented yet.
-    #[command(visible_alias = "wt")]
-    Worktree(Rest),
+    /// Push a git worktree into a VM and pull its commits back.
+    #[command(subcommand, visible_alias = "wt")]
+    Worktree(wt::WtCmd),
     /// Egress proxy: run it, and manage its clients, secrets and rules.
     #[command(subcommand)]
     Proxy(proxy::ProxyCmd),
@@ -208,7 +209,6 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Workspace(agent::WorkspaceCmd { sub: Some(s), .. }) => {
             return not_implemented(&format!("workspace {}", s.name()));
         }
-        Command::Worktree(_) => return not_implemented("worktree"),
         Command::Update(_) => return not_implemented("update"),
         Command::Activate(_) => return not_implemented("activate"),
         _ => {}
@@ -248,6 +248,7 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Amp(a) => agent::run(&c, &agent::AMP, &a).await,
         Command::Copilot(a) => agent::run(&c, &agent::COPILOT, &a).await,
         Command::Pi(a) => agent::run(&c, &agent::PI, &a).await,
+        Command::Worktree(a) => wt::run(&c, a).await,
         Command::Vm(v) => match v {
             VmCmd::List(a) => vm::list(&c, &a).await,
             VmCmd::Group(a) => vm::groups(&c, a.json).await,

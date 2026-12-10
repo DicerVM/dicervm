@@ -278,7 +278,7 @@ pub async fn version(c: &Client) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn name_of(n: &Node) -> String {
+pub(super) fn name_of(n: &Node) -> String {
     n.tags
         .iter()
         .find_map(|t| t.strip_prefix("name="))
@@ -286,7 +286,7 @@ fn name_of(n: &Node) -> String {
         .to_string()
 }
 
-fn status_str(s: Option<NodeStatus>) -> String {
+pub(super) fn status_str(s: Option<NodeStatus>) -> String {
     format!("{:?}", s.unwrap_or_default())
 }
 
