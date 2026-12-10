@@ -1,0 +1,17 @@
+[package]
+name = "dicer-types"
+description = "SlicerVM-compatible wire types shared by dicerd and dicer-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+chrono.workspace = true
+base64.workspace = true
+go-parse-duration.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
