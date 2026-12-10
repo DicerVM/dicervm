@@ -66,6 +66,43 @@ whatever `graceful_shutdown` says, and kills the VM when `shutdown_timeout`
 runs out. `--force` (or `force=true`) skips the guest request, as does
 `dicer vm delete --force`.
 
+## Start-up VMs
+
+A host group's `count: N` makes the daemon create `NAME-1` to `NAME-N` at
+start-up when they do not exist. They are persistent unless the group sets
+`persistent: false`: then they are ephemeral, removed when they stop or the
+daemon exits, and created afresh at the next start. VMs created through the
+API take `persistent` from the request.
+
+## SSH keys
+
+Each VM's default user gets the keys in `ssh_keys` under `config:`, the keys
+of the GitHub user `github_user` (from `https://github.com/<user>.keys`), and
+the request's `ssh_keys` and `import_user` (`dicer vm add --ssh-key`,
+`--import-user`). Keys are fetched when the VM is created and cached for 5
+minutes per user; duplicates (same type and key data) are dropped. A failed
+fetch is logged and the VM is created without those keys. The
+`DICER_GITHUB_URL` environment variable of the daemon replaces
+`https://github.com`.
+
+## Insecure registries
+
+`insecure_registry` under `config:` lets the daemon pull images from
+registries over HTTPS without certificate checks, or over plain HTTP:
+`true` for every registry, or a list of `host[:port]` entries as they appear
+in image references:
+
+```yaml
+config:
+  insecure_registry: ["registry.lan:5000", "10.0.0.2"]
+```
+
+containerd's Transfer service has no skip-verify option, so for those
+registries the daemon writes `<state-dir>/registry-hosts/<host>/hosts.toml`
+(HTTPS with `skip_verify`, then HTTP) and points the pull at that directory.
+For those pulls containerd's own registry config (`/etc/containerd/certs.d`)
+is not read.
+
 ## Trusted CAs in VMs
 
 A host group can make its VMs trust extra certificate authorities, for

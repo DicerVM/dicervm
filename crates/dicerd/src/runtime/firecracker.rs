@@ -41,6 +41,8 @@ impl FirecrackerRuntime {
     ) -> anyhow::Result<Self> {
         let images = ImageService::connect(ImageConfig {
             socket: containerd,
+            insecure_registries: cfg.insecure_registry.hosts(),
+            hosts_dir: paths.state_dir.join("registry-hosts"),
             ..Default::default()
         })
         .await

@@ -104,6 +104,8 @@ CreateNode {
 }
 ```
 `network.allow`/`drop`: absent means inherit from the group; `[]` means clear.
+`import_user`: a GitHub user whose keys are added (an invalid name → 400; a
+failed fetch is logged and ignored).
 Response 201 (Go also accepts 200):
 ```json
 {"hostname":"sbox-1","hostgroup":"sbox","ip":"192.168.137.2/24","created_at":"…","arch":"amd64"}

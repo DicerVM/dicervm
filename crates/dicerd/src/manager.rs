@@ -95,6 +95,8 @@ pub struct Manager {
     proxy: std::sync::OnceLock<dicer_proxy::Proxy>,
     /// Dummy interfaces holding proxy bind addresses.
     proxy_dummies: StdMutex<Vec<String>>,
+    /// Keys imported from GitHub (`github_user`, `import_user`).
+    github_keys: crate::ghkeys::GithubKeys,
     me: Weak<Manager>,
 }
 
@@ -143,6 +145,7 @@ impl Manager {
             ca_certs: StdMutex::default(),
             proxy: std::sync::OnceLock::new(),
             proxy_dummies: StdMutex::default(),
+            github_keys: Default::default(),
             me: me.clone(),
         })
     }
@@ -256,7 +259,7 @@ impl Manager {
                     continue;
                 }
                 let req = CreateNodeRequest {
-                    persistent: true,
+                    persistent: g.persistent.unwrap_or(true),
                     ..Default::default()
                 };
                 let new = NewVm {
@@ -452,6 +455,16 @@ impl Manager {
         let net = self
             .network_for(&g, req.network.as_ref())
             .map_err(|e| ApiError::bad_request(format!("{e:#}")))?;
+        let import_user = req.import_user.trim();
+        if !import_user.is_empty() && !crate::ghkeys::valid_user(import_user) {
+            return Err(ApiError::bad_request(format!(
+                "invalid import_user {import_user:?}"
+            )));
+        }
+        let imported = self
+            .github_keys
+            .keys_for(&[&self.cfg.github_user, import_user])
+            .await;
 
         // Pick a hostname and address under the allocation lock.
         let rec = {
@@ -493,8 +506,14 @@ impl Manager {
                     .map_err(|e| ApiError::bad_request(e.to_string()))?;
                 lease.ip.to_string()
             };
-            let mut ssh_keys = self.cfg.ssh_keys.clone();
-            ssh_keys.extend(req.ssh_keys.iter().cloned());
+            let ssh_keys = crate::ghkeys::merge_keys(
+                self.cfg
+                    .ssh_keys
+                    .iter()
+                    .chain(&req.ssh_keys)
+                    .cloned()
+                    .chain(imported),
+            );
             let rec = NodeRecord {
                 hostname,
                 group: g.name.clone(),

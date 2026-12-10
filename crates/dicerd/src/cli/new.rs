@@ -105,9 +105,13 @@ pub struct NewArgs {
     /// in the config.
     #[arg(long)]
     pub userdata_file: Option<PathBuf>,
-    /// Keep VMs (and their disks) across daemon restarts.
-    #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
-    pub persistent: bool,
+    /// Keep the `count` VMs and their disks across daemon restarts
+    /// (default true); false recreates them at each start.
+    #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
+    pub persistent: Option<bool>,
+    /// DNS server for the VMs (repeatable; default 8.8.8.8 and 1.1.1.1).
+    #[arg(long = "dns", value_name = "IP")]
+    pub dns: Vec<String>,
     /// Shut VMs down cleanly when the daemon stops (false: stop them at once).
     #[arg(long, default_value_t = true, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     pub graceful_shutdown: bool,
@@ -115,7 +119,8 @@ pub struct NewArgs {
     #[arg(long)]
     pub shutdown_timeout: Option<String>,
     /// Run the egress proxy for the group in the daemon (with a generated
-    /// CA). Best with `--net isolated --drop 0.0.0.0/0`.
+    /// CA). Best with `--net isolated --drop 0.0.0.0/0`; the guest proxy
+    /// helper's DNS stub also needs `--dns 127.0.0.1`.
     #[arg(long)]
     pub proxy: bool,
     /// Proxy listen address, or ADDRESS/PREFIX (default 192.168.222.1).
@@ -170,10 +175,12 @@ struct GroupOut {
     count: u32,
     vcpu: u32,
     ram_gb: u64,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    persistent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persistent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     userdata: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dns_servers: Vec<String>,
     network: NetOut,
     #[serde(skip_serializing_if = "Option::is_none")]
     ca: Option<CaOut>,
@@ -476,6 +483,17 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
     let mut seen = std::collections::HashSet::new();
     ssh_keys.retain(|k| seen.insert(k.clone()));
 
+    let dns_servers = a
+        .dns
+        .iter()
+        .map(|d| {
+            d.trim()
+                .parse::<Ipv4Addr>()
+                .map(|ip| ip.to_string())
+                .with_context(|| format!("--dns {d:?} is not an IPv4 address"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
     if let Some(t) = &a.shutdown_timeout {
         dicer_types::duration::parse_go_duration(t).map_err(|_| {
             anyhow::anyhow!("--shutdown-timeout {t:?}: want a duration such as 90s")
@@ -493,6 +511,7 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
                 ram_gb: a.ram,
                 persistent: a.persistent,
                 userdata,
+                dns_servers,
                 network: net,
                 ca: a.proxy.then_some(CaOut { generate: true }),
                 proxy: a.proxy.then(|| ProxyOut {
@@ -569,7 +588,8 @@ mod tests {
         assert_eq!(g.count, 1);
         assert_eq!(g.vcpu, 2);
         assert_eq!(g.ram_bytes(), 4 << 30);
-        assert!(!g.persistent);
+        assert_eq!(g.persistent, None);
+        assert!(g.dns_servers.is_empty());
         let spec = g.network_spec().unwrap();
         assert_eq!(spec.mode, Mode::Bridge);
         assert_eq!(spec.bridge, "brsbox0");
@@ -628,6 +648,9 @@ mod tests {
                 "--userdata-file",
                 ud.to_str().unwrap(),
                 "--persistent",
+                "--dns",
+                "127.0.0.1",
+                "--dns=9.9.9.9",
                 "--graceful-shutdown=false",
                 "--shutdown-timeout",
                 "90s",
@@ -638,7 +661,8 @@ mod tests {
         let cfg = load(&yaml);
         let g = &cfg.host_groups[0];
         assert_eq!((g.count, g.vcpu, g.ram_bytes()), (0, 4, 8 << 30));
-        assert!(g.persistent);
+        assert_eq!(g.persistent, Some(true));
+        assert_eq!(g.dns_servers, vec!["127.0.0.1", "9.9.9.9"]);
         assert_eq!(g.userdata().unwrap(), "#!/bin/bash\necho 'hi: there'\n");
         let spec = g.network_spec().unwrap();
         assert_eq!(spec.bridge, "bradm0");
@@ -832,9 +856,12 @@ mod tests {
             &["g", "--tap-prefix", "fifteen-chars-x"],
             &["g", "--shutdown-timeout", "soon"],
             &["g", "--ssh-key", "/nonexistent/key.pub"],
+            &["g", "--dns", "dns.google"],
         ] {
             assert!(render(&args(argv), vec![]).is_err(), "{argv:?}");
         }
+        let yaml = render(&args(&["g", "--persistent=false"]), vec![]).unwrap();
+        assert_eq!(load(&yaml).host_groups[0].persistent, Some(false));
         // devmapper is what DicerVM uses anyway.
         render(&args(&["g", "--storage", "devmapper"]), vec![]).unwrap();
     }

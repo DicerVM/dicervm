@@ -278,7 +278,10 @@ uses before it is printed. Flags:
 
 - `--count N` (default 1; 0 creates VMs only through the API), `--cpu N`
   (alias `--vcpu`, default 2), `--ram N` in GiB (default 4),
-  `--persistent[=true|false]` (default false).
+  `--persistent[=true|false]` writes `persistent` (unset: the `count` VMs
+  are persistent).
+- `--dns IP` (repeatable) writes `dns_servers` (default 8.8.8.8 and
+  1.1.1.1).
 - `--net bridge|isolated|macvtap` (default bridge).
 - Bridge mode: the bridge is `br<group>0` and the TAP prefix is the group
   name, both cut to fit Linux's 15-character interface names. `--cidr`
@@ -296,7 +299,8 @@ uses before it is printed. Flags:
   running.md).
 - `--proxy` writes `proxy:` and `ca: {generate: true}`, so the daemon runs
   the egress proxy for the group (docs/proxy.md); use it with `--net
-  isolated --drop 0.0.0.0/0`. `--proxy-bind ADDR[/PREFIX]`,
+  isolated --drop 0.0.0.0/0`, and `--dns 127.0.0.1` for the guest proxy
+  helper's DNS stub. `--proxy-bind ADDR[/PREFIX]`,
   `--proxy-deny-cidr CIDR` (repeatable) and `--proxy-mode strict|audit` set
   its fields.
 - `--tap-prefix P`: TAP device prefix (at most 14 characters).
