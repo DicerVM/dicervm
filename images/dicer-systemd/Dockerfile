@@ -57,6 +57,7 @@ ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY vendor ./vendor
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=dicer-cargo-registry \
     --mount=type=cache,target=/build/target,id=dicer-agent-target-${TARGETARCH} \
     set -eux; \
