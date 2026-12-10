@@ -76,7 +76,7 @@ RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
         systemd systemd-sysv udev dbus libnss-myhostname \
-        iproute2 iputils-ping netbase ca-certificates \
+        iproute2 iptables iputils-ping netbase ca-certificates \
         openssh-server sudo curl less nano procps python3; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/* /var/cache/debconf/*-old /var/log/apt/* /var/log/dpkg.log
