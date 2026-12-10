@@ -49,6 +49,12 @@ pub struct NodeRecord {
     /// Memory snapshot taken by `suspend`, consumed by `restore`.
     #[serde(default)]
     pub suspended: Option<SuspendRecord>,
+    /// `suspended` was taken by daemon shutdown: the next start restores it.
+    #[serde(default)]
+    pub suspended_on_shutdown: bool,
+    /// The VM was paused when daemon shutdown suspended it.
+    #[serde(default)]
+    pub paused_on_shutdown: bool,
     /// Guest fix-ups for forked VMs (the agent applies them once).
     #[serde(default)]
     pub fixups: Vec<String>,

@@ -43,10 +43,11 @@ Top level:
 - `dicer secret create|list|update|remove`.
 - `dicer worktree push|pull|list` (alias `dicer wt`): move a git worktree
   into a VM and its commits back (see "worktree" below).
-- `dicer up CONFIG [--force]`: run the daemon (see docs/running.md and
-  "up --force" below).
+- `dicer up CONFIG [--force] [--suspend-on-shutdown]`: run the daemon (see
+  docs/running.md and "up --force" below).
 - `dicer new HOSTGROUP`: print a config file (see "new" below).
-- `dicer service generate [CONFIG]`: print or install a systemd unit.
+- `dicer service generate [CONFIG] [--suspend-on-shutdown]`: print or
+  install a systemd unit.
 - `dicer image list|remove|wipe` and `dicer disk list|export`: host-side
   admin commands that talk to containerd directly (see "image and disk").
 - `dicer ca init --hostgroup G [--force]` and `dicer ca issue --hostgroup G
@@ -405,8 +406,8 @@ what it needs when it starts.
   "not implemented yet" error.
 - `new` has no `--storage`, `--storage-size`, `--min` or `--ca`, inlines
   `--userdata-file`, and defaults the TAP prefix to the group name.
-- `service generate` has no `--license-file` or `--suspend-on-shutdown`, and
-  passes extra `dicer up` arguments given after `--`.
+- `service generate` has no `--license-file`, and passes extra `dicer up`
+  arguments given after `--`.
 - `image` and `disk` work on containerd images and devmapper snapshots, as
   DicerVM has no image-file storage; `image wipe` keeps images that disks
   or commits are built on.
