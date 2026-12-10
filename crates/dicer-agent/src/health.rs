@@ -1,17 +1,25 @@
-use crate::state::AppState;
-use axum::{Json, extract::State};
+use crate::{error::ApiError, state::AppState};
+use axum::{Json, extract::State, http::StatusCode};
 use dicer_types::node::AgentHealth;
 use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// `GET /v1/health`.
-pub async fn health(State(state): State<AppState>) -> Json<AgentHealth> {
+/// `GET /v1/health`. 503 while boot-time guest setup is still running, so
+/// callers waiting for the agent don't run commands before the hostname,
+/// DNS, trusted CAs and secrets are in place.
+pub async fn health(State(state): State<AppState>) -> Result<Json<AgentHealth>, ApiError> {
+    if !state.setup_done() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "guest setup in progress",
+        ));
+    }
     let userdata = std::fs::read_to_string(state.userdata_exit_file()).ok();
     let userdata_exit_code = userdata
         .as_deref()
         .and_then(|s| s.trim().parse::<i32>().ok());
-    Json(AgentHealth {
+    Ok(Json(AgentHealth {
         hostname: nix::unistd::gethostname()
             .map(|h| h.to_string_lossy().into_owned())
             .unwrap_or_default(),
@@ -22,7 +30,7 @@ pub async fn health(State(state): State<AppState>) -> Json<AgentHealth> {
         userdata_ran: userdata.is_some(),
         userdata_exit_code,
         ip: primary_ipv4().unwrap_or_default(),
-    })
+    }))
 }
 
 fn system_uptime() -> Duration {

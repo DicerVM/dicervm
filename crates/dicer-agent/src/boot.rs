@@ -234,6 +234,7 @@ pub async fn run(boot: Arc<Boot>, state: AppState) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("boot: no config from host, skipping guest setup: {e:#}");
+            state.mark_setup_done();
             return;
         }
     };
@@ -293,6 +294,8 @@ pub async fn run(boot: Arc<Boot>, state: AppState) {
         Ok(n) => tracing::info!("boot: secrets: {n} written"),
         Err(e) => tracing::warn!("boot: secrets failed: {e:#}"),
     }
+    // Ready for commands; userdata has its own wait mode (`wait=userdata`).
+    state.mark_setup_done();
     run_userdata(&boot, &state, &cfg).await;
     tracing::info!("boot: guest setup done");
 }

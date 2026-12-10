@@ -294,3 +294,41 @@ async fn secrets_sync_without_boot_channel_is_503() {
         .unwrap();
     assert_eq!(r.status(), 503);
 }
+
+#[tokio::test]
+async fn health_is_503_until_guest_setup_is_done() {
+    let fake = Fake::default();
+    let addr = fake_server(fake.clone()).await;
+    let e = env(addr);
+    *fake.config.lock().unwrap() = BootConfig {
+        hostname: "vm-h".into(),
+        ..Default::default()
+    };
+    let app = dicer_agent::router(e.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let agent = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let status = || async {
+        reqwest::get(format!("http://{agent}/v1/health"))
+            .await
+            .unwrap()
+            .status()
+    };
+
+    assert_eq!(status().await, 503);
+    boot::run(e.boot.clone(), e.state.clone()).await;
+    assert_eq!(status().await, 200);
+}
+
+#[tokio::test]
+async fn health_is_ready_without_boot_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dicer_agent::router(AppState::new(dir.path().join("state")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = reqwest::get(format!("http://{addr}/v1/health"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
