@@ -12,7 +12,10 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock, Weak},
+    sync::{
+        Arc, RwLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -117,7 +120,8 @@ pub struct Matched {
 
 struct Inner {
     state: State,
-    kinds: HashMap<String, Arc<dyn SecretKind>>,
+    /// Built credentials and the generation of their [`Persist`] handle.
+    kinds: HashMap<String, (u64, Arc<dyn SecretKind>)>,
 }
 
 pub struct Store {
@@ -125,6 +129,7 @@ pub struct Store {
     sealer: Sealer,
     inner: RwLock<Inner>,
     me: Weak<Store>,
+    generation: AtomicU64,
 }
 
 pub fn hash_token(token: &str) -> String {
@@ -184,19 +189,17 @@ impl Store {
                 kinds: HashMap::new(),
             }),
             me: me.clone(),
+            generation: AtomicU64::new(1),
         });
         {
             let mut inner = store.inner.write().unwrap();
             let secrets = inner.state.secrets.clone();
             for s in secrets {
-                match secret::build(
-                    &s.kind,
-                    &s.value,
-                    s.source_file.as_deref(),
-                    store.persist(&s.name),
-                ) {
+                let persist = store.persist(&s.name);
+                let generation = persist.generation;
+                match secret::build(&s.kind, &s.value, s.source_file.as_deref(), persist) {
                     Ok(k) => {
-                        inner.kinds.insert(s.name.clone(), k);
+                        inner.kinds.insert(s.name.clone(), (generation, k));
                     }
                     Err(e) => {
                         tracing::warn!("secret {}: {e}; rules using it will not match", s.name)
@@ -210,10 +213,12 @@ impl Store {
         Ok(store)
     }
 
+    /// A persist handle for a new incarnation of secret `name`.
     fn persist(&self, name: &str) -> Persist {
         Persist {
             store: self.me.clone(),
             name: name.to_string(),
+            generation: self.generation.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -341,12 +346,9 @@ impl Store {
         if s.value.is_empty() {
             return Err(StoreError::BadRequest("value is required".into()));
         }
-        let kind = secret::build(
-            t.as_str(),
-            &s.value,
-            s.source_file.as_deref(),
-            self.persist(&s.name),
-        )?;
+        let persist = self.persist(&s.name);
+        let generation = persist.generation;
+        let kind = secret::build(t.as_str(), &s.value, s.source_file.as_deref(), persist)?;
         self.mutate(|inner| {
             let now = Utc::now();
             let existing = inner.state.secrets.iter().position(|x| x.name == s.name);
@@ -366,7 +368,7 @@ impl Store {
                     .map(|i| inner.state.secrets[i].created_at)
                     .unwrap_or(now),
                 updated_at: existing.map(|_| now),
-                adopted_at: None,
+                adopted_at: t.adopted().then_some(now),
                 refreshed_at: None,
             };
             let info = info_of(&rec);
@@ -374,7 +376,7 @@ impl Store {
                 Some(i) => inner.state.secrets[i] = rec,
                 None => inner.state.secrets.push(rec),
             }
-            inner.kinds.insert(s.name.clone(), kind);
+            inner.kinds.insert(s.name.clone(), (generation, kind));
             Ok(info)
         })
     }
@@ -406,15 +408,41 @@ impl Store {
     }
 
     /// Called through [`Persist::save`] when a secret refreshed itself.
-    pub(crate) fn secret_refreshed(&self, name: &str, value: String) -> anyhow::Result<()> {
-        let r = self.mutate(|inner| {
-            if let Some(s) = inner.state.secrets.iter_mut().find(|s| s.name == name) {
-                s.value = value;
-                s.refreshed_at = Some(Utc::now());
-            }
-            Ok(())
-        });
-        r.map_err(|e| anyhow::anyhow!("{e}"))
+    pub(crate) fn secret_refreshed(
+        &self,
+        name: &str,
+        generation: u64,
+        value: String,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner.write().unwrap();
+        if inner.kinds.get(name).map(|(g, _)| *g) != Some(generation) {
+            return Ok(());
+        }
+        let Some(s) = inner.state.secrets.iter_mut().find(|s| s.name == name) else {
+            return Ok(());
+        };
+        s.value = value;
+        s.refreshed_at = Some(Utc::now());
+        self.save(&inner)
+    }
+
+    /// The stored value of a secret (tests).
+    #[cfg(test)]
+    pub(crate) fn secret_value(&self, name: &str) -> Option<String> {
+        let inner = self.inner.read().unwrap();
+        inner
+            .state
+            .secrets
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| s.value.clone())
+    }
+
+    /// The built credential of a secret (tests).
+    #[cfg(test)]
+    pub(crate) fn secret_kind(&self, name: &str) -> Option<Arc<dyn SecretKind>> {
+        let inner = self.inner.read().unwrap();
+        inner.kinds.get(name).map(|(_, k)| k.clone())
     }
 
     // ---- rules ----
@@ -571,7 +599,7 @@ impl Store {
                     let rec = inner.state.secrets.iter().find(|s| &s.name == name);
                     let kind = inner.kinds.get(name);
                     match (rec, kind) {
-                        (Some(rec), Some(kind)) if rules::host_matches(&rec.host, host) => {
+                        (Some(rec), Some((_, kind))) if rules::host_matches(&rec.host, host) => {
                             Some((name.clone(), kind.clone()))
                         }
                         _ => continue,
@@ -768,6 +796,55 @@ mod tests {
     }
 
     #[test]
+    fn refreshes_only_reach_the_current_secret() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.json");
+        let mk: [u8; 32] = rand::random();
+        let s = Store::open(&p, &mk).unwrap();
+        let new = |value: &str, kind: &str| NewSecret {
+            name: "k".into(),
+            host: "h".into(),
+            kind: kind.into(),
+            value: value.into(),
+            source_file: None,
+            force: true,
+        };
+        let info = s.create_secret(new("v1", "bearer")).unwrap();
+        assert!(info.adopted_at.is_none());
+        let old = s.persist("k");
+        // `persist` handed out a fresh generation that no secret owns.
+        old.save("stale".into()).unwrap();
+        assert_eq!(s.secret_value("k").unwrap(), "v1");
+
+        let v = r#"{"access_token":"ghu_a"}"#;
+        let info = s.create_secret(new(v, "github-app-user")).unwrap();
+        assert!(info.adopted_at.is_some() && info.refreshed_at.is_none());
+        let generation = s.inner.read().unwrap().kinds["k"].0;
+        let cur = Persist {
+            store: s.me.clone(),
+            name: "k".into(),
+            generation,
+        };
+        cur.save(r#"{"access_token":"ghu_b"}"#.into()).unwrap();
+        assert!(s.secret_value("k").unwrap().contains("ghu_b"));
+        assert!(s.list_secrets()[0].refreshed_at.is_some());
+        drop(s);
+        // Survives a restart, and the reopened store builds it.
+        let s = Store::open(&p, &mk).unwrap();
+        assert!(s.secret_value("k").unwrap().contains("ghu_b"));
+        assert!(s.secret_kind("k").is_some());
+        let generation = s.inner.read().unwrap().kinds["k"].0;
+        s.delete_secret("k").unwrap();
+        let after = Persist {
+            store: s.me.clone(),
+            name: "k".into(),
+            generation,
+        };
+        after.save("x".into()).unwrap();
+        assert!(s.secret_value("k").is_none());
+    }
+
+    #[test]
     fn secret_binding_and_expiry() {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("s.json"), &rand::random()).unwrap();
@@ -799,7 +876,7 @@ mod tests {
                 source_file: None,
                 force: false,
             }),
-            Err(StoreError::BadRequest(m)) if m.contains("not supported yet")
+            Err(StoreError::BadRequest(m)) if m.contains("refresh_token")
         ));
 
         let mut e = rule("c", "e.com");

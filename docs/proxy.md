@@ -149,12 +149,265 @@ dicer proxy secret create llm --host api.example.com --value-file ./token
 dicer proxy allow web-1 --host api.example.com --secret llm
 ```
 
-Types: `bearer` (default) sends `Authorization: Bearer VALUE`; `basic` takes
-`user:pass` and sends `Authorization: Basic base64(user:pass)`. The OAuth
-and GitHub App types of SlicerVM are accepted names but are refused with
-"not supported yet". `--value-file` strips trailing whitespace. `--force`
-replaces an existing secret; rules keep pointing at it by name. Values are
-never returned by the API.
+The value comes from `--value` or `--value-file` (trailing whitespace is
+stripped). `--force` replaces an existing secret; rules keep pointing at it
+by name. Values are never returned by the API. A secret is injected only
+into requests for its own host, and only through a rule that names it.
+
+## Secret types
+
+`--type` selects how the value is read and what is injected. `bearer` and
+`basic` are fixed values. The other types are adopted: the credential is
+obtained on the host (by the tool's own login or by `dicer proxy oauth`),
+handed to the proxy, and from then on kept by the proxy. The VM never sees
+it.
+
+For adopted types the proxy:
+
+- refreshes the access token in the background five minutes before it
+  expires, and on demand if a request finds it due;
+- writes rotated material (a new refresh token, a new access token and its
+  expiry) back to the sealed state, so a restart continues where it left
+  off. The JSON of `secret list` shows when the secret was adopted
+  (`adopted_at`) and last refreshed (`refreshed_at`);
+- logs each refresh, for example `secret claude: refreshed oauth-claude
+  token, valid until 2026-12-10T18:00:00Z`;
+- answers a request whose token cannot be refreshed with 502 `credential
+  unavailable (secret NAME)` without sending it upstream, logs `deny ...
+  reason=secret-error` and a line such as `secret grok: oauth-xai token
+  refresh failed: xAI token endpoint returned 400 Bad Request:
+  invalid_grant (token revoked)`, and retries in the background with
+  backoff. A token that is due but not yet expired is still used while the
+  refresh fails.
+
+Log lines and errors carry the HTTP status and the OAuth `error` fields
+only; tokens, refresh tokens and client secrets are never logged.
+
+Every adopted type accepts extra fields that override its endpoints, so a
+credential can be pointed at a different (or test) server: `token_endpoint`
+and `client_id` where the type refreshes through OAuth, `api_endpoint` for
+`github-app`.
+
+Re-adopting after a new login on the host is `secret create --force` with
+the new file.
+
+### bearer
+
+The value is sent as `Authorization: Bearer VALUE`. This is the default.
+
+### basic
+
+The value is `user:pass` and is sent as `Authorization: Basic
+base64(user:pass)`.
+
+### oauth-claude
+
+For Claude Code logged in with a Claude subscription:
+
+```sh
+dicer proxy secret create claude-1 --host api.anthropic.com \
+  --type oauth-claude --value-file ~/.claude/.credentials.json
+```
+
+The value is Claude Code's `.credentials.json`
+(`claudeAiOauth.accessToken`, `refreshToken`, `expiresAt` in milliseconds,
+`scopes`) or a JSON object with `accessToken` and `refreshToken` at the top
+level (snake_case also works). `refreshToken` is required.
+
+Requests get `Authorization: Bearer ACCESS`. A client `x-api-key` header is
+removed, and `oauth-2025-04-20` is added to `anthropic-beta` unless the
+client already sent it, because the Messages API only accepts OAuth access
+tokens with that beta flag. The VM can therefore run Claude Code with a
+placeholder API key.
+
+Refresh is a JSON POST of `grant_type=refresh_token`, the refresh token and
+Claude Code's client id `9d1c250a-e61b-44d9-88ed-5944d1962f5e` to
+`https://platform.claude.com/v1/oauth/token` (the endpoint that replaced
+`console.anthropic.com/v1/oauth/token`). Both can be overridden with
+`token_endpoint` and `client_id`.
+
+### oauth-codex
+
+For Codex logged in with ChatGPT (`codex login`):
+
+```sh
+dicer proxy secret create codex-1 --host chatgpt.com \
+  --type oauth-codex --value-file ~/.codex/auth.json
+```
+
+The value is Codex's `auth.json` (`tokens.access_token`, `refresh_token`,
+`id_token`, `account_id`) or the same fields at the top level.
+`refresh_token` is required; `account_id` may be left out when the id token
+carries it. The expiry is the access token's `exp` claim, or `expires_at`
+when given.
+
+Requests get `Authorization: Bearer ACCESS` and `chatgpt-account-id:
+ACCOUNT`. Refresh is a JSON POST of `grant_type=refresh_token`, the refresh
+token and Codex's client id `app_EMoamEEZ73f0CkXaXp7hrann` to
+`https://auth.openai.com/oauth/token`.
+
+### oauth-github-copilot
+
+For GitHub Copilot through opencode:
+
+```sh
+dicer proxy secret create copilot-1 --host api.githubcopilot.com \
+  --type oauth-github-copilot --value-file ~/.local/share/opencode/auth.json
+```
+
+The value is opencode's `auth.json` (its `github-copilot` entry, with
+`refresh` and `access`) or `refresh`, `access` or `access_token` at the top
+level. The GitHub token is the first of these that looks like one.
+
+- A `gho_*` token (what current opencode stores) is sent as
+  `Authorization: token GHO`. There is nothing to refresh.
+- A legacy `ghu_*` token is exchanged at
+  `https://api.github.com/copilot_internal/v2/token` for a short-lived
+  Copilot session token, sent as `Authorization: Bearer SESSION`, and
+  exchanged again before the session token's `expires_at`.
+
+### oauth-xai
+
+For xAI (Grok):
+
+```sh
+dicer proxy oauth xai > ./xai-oauth.json
+dicer proxy secret create xai-1 --host api.x.ai \
+  --type oauth-xai --value-file ./xai-oauth.json
+rm ./xai-oauth.json
+```
+
+The value is the JSON `dicer proxy oauth xai` prints, or any JSON object
+with `access_token` and `refresh_token`. Optional fields are
+`token_endpoint` (default `https://auth.x.ai/oauth2/token`), `client_id`,
+and `expires_at` or `obtained_at` with `expires_in`; without them the
+expiry is the access token's `exp` claim if it is a JWT.
+
+Requests get `Authorization: Bearer ACCESS`. Refresh is a form POST of
+`grant_type=refresh_token`, the refresh token and the client id to
+`token_endpoint`.
+
+`dicer proxy oauth xai` runs the authorization code flow with PKCE. It
+reads the endpoints from `https://auth.x.ai/.well-known/openid-configuration`
+(falling back to `/oauth2/authorize` and `/oauth2/token`), listens on
+`127.0.0.1:56121` (`--port`) for the redirect to `/callback`, prints the
+URL to open on stderr, and prints the adoptable JSON on stdout:
+
+```json
+{
+  "type": "oauth-xai",
+  "access_token": "...",
+  "refresh_token": "...",
+  "id_token": "...",
+  "token_type": "Bearer",
+  "token_endpoint": "https://auth.x.ai/oauth2/token",
+  "client_id": "b1a00492-073a-47ea-816f-4c329264a828",
+  "obtained_at": "2026-12-10T12:34:56Z",
+  "expires_at": "2026-12-10T18:34:56Z"
+}
+```
+
+If the browser runs on another machine and cannot reach the callback,
+paste the code, or the whole URL it was redirected to, on stdin. The client
+id defaults to the public client of xAI's Grok CLI and the scope to `openid
+profile email offline_access grok-cli:access api:access`; `--client-id`,
+`--issuer` and `--scope` change them.
+
+### oauth-client-creds
+
+For services that issue tokens with the OAuth client credentials grant:
+
+```json
+{
+  "token_endpoint": "https://auth.example.com/oauth/token",
+  "client_id": "my-client",
+  "client_secret": "...",
+  "scope": "read write"
+}
+```
+
+`scope` (a string or a list) and `audience` are optional. The proxy gets a
+token as soon as the secret is created, keeps it in memory only, and gets a
+new one before it expires. The client authenticates with HTTP Basic first
+and, if the endpoint answers 400 or 401, with the credentials in the form
+body, then keeps using whichever worked. Requests get `Authorization:
+Bearer ACCESS`.
+
+### github-app-user
+
+A GitHub App user access token, for "act as the user" API calls:
+
+```sh
+dicer proxy oauth github-app-user --client-id Iv1.xxxxx > ./gh-user.json
+dicer proxy secret create gh-user --host api.github.com \
+  --type github-app-user --value-file ./gh-user.json
+```
+
+`dicer proxy oauth github-app-user` runs GitHub's device flow (enable it in
+the app's settings): it prints the verification URL and code on stderr,
+waits for approval and prints:
+
+```json
+{
+  "type": "github-app-user",
+  "client_id": "Iv1.xxxxx",
+  "access_token": "ghu_...",
+  "refresh_token": "ghr_...",
+  "token_type": "bearer",
+  "token_endpoint": "https://github.com/login/oauth/access_token",
+  "expires_at": "2026-12-10T20:34:56Z",
+  "refresh_token_expires_at": "2027-06-10T12:34:56Z",
+  "obtained_at": "2026-12-10T12:34:56Z"
+}
+```
+
+`--github-url https://github.example.com` targets GitHub Enterprise Server,
+and `--scope` passes a scope.
+
+The value is that JSON or any JSON object with `access_token`. With
+`refresh_token`, `client_id` and `expires_at` the token is refreshed by a
+form POST of `grant_type=refresh_token` to `token_endpoint` (adding
+`client_secret` if the value has one); otherwise it is used until it
+expires. Requests get `Authorization: Bearer ACCESS`.
+
+### github-app
+
+Lets a VM clone and push over HTTPS with a GitHub App's installation
+tokens, without holding a token or the app's key:
+
+```yaml
+app_id: 12345
+private_key_file: /etc/dicer/github-app.pem
+# or the PEM inline:
+# private_key: |
+#   -----BEGIN RSA PRIVATE KEY-----
+#   ...
+api_endpoint: https://api.github.com
+# installation_id: 678
+```
+
+```sh
+dicer proxy secret create reviewfn --host github.com \
+  --type github-app --value-file ./gh-app.yaml
+dicer proxy allow ci-1 --host github.com --secret reviewfn
+```
+
+The value is YAML or JSON. With `private_key_file` only the path is stored
+in the proxy state; the key is read from it each time a token is minted, so
+it can be replaced on disk. A relative path is taken relative to the
+directory of the `--value-file`. With `private_key` the PEM is stored in
+the sealed state. For GitHub Enterprise Server set `api_endpoint` to the
+API root, for example `https://github.example.com/api/v3`.
+
+For each request the proxy takes the owner and repository from the path
+(`/OWNER/REPO.git/...`, or `/repos/OWNER/REPO/...`), signs an RS256 app
+JWT, looks up the app's installation for that repository, mints an
+installation token and sends `Authorization: Basic
+base64(x-access-token:TOKEN)`, which git accepts. Installations are cached
+per owner and tokens per installation until five minutes before they
+expire. With `installation_id` the lookup is skipped, which also allows
+paths that name no repository. A repository the app is not installed on
+gets 502 and `the GitHub App is not installed for OWNER` in the log.
 
 ## Commands
 
@@ -172,9 +425,13 @@ the usual `--url`, `--token` and `--token-file`, except that `client create
 - `proxy revoke CLIENT --host H`: removes every rule for H. With any of
   `--method`, `--path`, `--port` or `--passthrough` it removes only the
   rule created with the same flags.
-- `proxy secret create NAME --host H [--type bearer|basic] (--value V |
+- `proxy secret create NAME --host H [--type TYPE] (--value V |
   --value-file F) [--force]`, `proxy secret list [--json]`, `proxy secret
-  delete NAME`.
+  delete NAME`. See "Secret types" for the types.
+- `proxy oauth xai [--port 56121] [--client-id ID] [--issuer URL]
+  [--scope S]` and `proxy oauth github-app-user --client-id ID
+  [--github-url URL] [--scope S]`: log in on this host and print JSON to
+  adopt. They do not talk to the daemon.
 
 ## Files
 
@@ -194,7 +451,16 @@ In `<state-dir>/proxy` (mode 0700):
 
 ## Differences from SlicerVM
 
-- Only bearer and basic secrets are supported so far.
+- `oauth-claude` documents what it does to headers: it removes `x-api-key`
+  and adds the OAuth beta flag to `anthropic-beta`.
+- The JSON printed by `proxy oauth xai` also has `client_id` and
+  `expires_at`.
+- Every adopted type accepts endpoint and client id overrides in its value.
+- `github-app` reads `private_key_file` again for every mint and resolves a
+  relative path against the value file's directory.
+- The OAuth client details of Claude Code, Codex and the Grok CLI are
+  taken from public sources and may change upstream; the overrides above
+  are the way around that.
 - Inner requests are HTTP/1.1 only; WebSocket upgrades through an
   intercepted connection are not supported (use passthrough).
 - A secret is only injected for requests to its own host.

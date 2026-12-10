@@ -45,10 +45,15 @@ Top level:
   they need root. See docs/running.md.
 - `dicer proxy up --hostgroup G [--bind IP] ...`: run the egress proxy (as
   root). `dicer proxy client|allow|rules|revoke|secret ...` manage its
-  clients, rules and secrets through the daemon. See docs/proxy.md.
+  clients, rules and secrets through the daemon. `dicer proxy oauth xai
+  [--port 56121]` and `dicer proxy oauth github-app-user --client-id ID
+  [--github-url URL]` log in on the host and print JSON to adopt with
+  `secret create --type oauth-xai|github-app-user --value-file`; they do
+  not need the daemon. See docs/proxy.md for the secret types.
 
-`new`, `service`, `image`, `disk` and `vm route` work without a running
-daemon; `disk` asks the daemon about VM states when it can reach it.
+`new`, `service`, `image`, `disk`, `vm route` and `proxy oauth` work
+without a running daemon; `disk` asks the daemon about VM states when it
+can reach it.
 
 `dicer vm` (alias `dicer v`):
 

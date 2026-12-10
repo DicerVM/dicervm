@@ -449,7 +449,7 @@ docs/proxy.md.
 | `GET /proxy/v1/clients` | 200 `[{name, created_at}]` |
 | `GET /proxy/v1/clients/{name}` | 200, the client's rules in match order; 404 |
 | `DELETE /proxy/v1/clients/{name}` | 204 (rules go too); 404 |
-| `POST /proxy/v1/secrets` `{name, host, type?, value, source_file?, force?}` | 201 with the secret (no value); 409 exists without `force`; 400 bad value, unknown type, or a type not supported yet (OAuth and GitHub App types) |
+| `POST /proxy/v1/secrets` `{name, host, type?, value, source_file?, force?}` | 201 with the secret (no value); 409 exists without `force`; 400 bad value (including adopted OAuth or GitHub App material that does not parse) or unknown type; adopted types get `adopted_at` set and `refreshed_at` on each refresh |
 | `GET /proxy/v1/secrets` | 200 `[{name, host, type, created_at, updated_at, adopted_at, refreshed_at}]` |
 | `DELETE /proxy/v1/secrets/{name}` | 204; 404 |
 | `POST /proxy/v1/allows` `{client, host, secret?, methods?, paths?, ports?, ttl_seconds?, passthrough?}` | 201 with the rule; 404 unknown client or secret; 400 passthrough with secret/methods/paths, bad host, path, method or port |

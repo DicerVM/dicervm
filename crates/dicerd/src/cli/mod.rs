@@ -222,6 +222,7 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Image(a) => return image::run(a).await,
         Command::Disk(a) => return disk::run(&conn, a).await,
         Command::Proxy(proxy::ProxyCmd::Up(a)) => return proxy::up(a).await,
+        Command::Proxy(proxy::ProxyCmd::Oauth(a)) => return proxy::oauth(a).await,
         // `--token` here is the new client's token, not the API token.
         Command::Proxy(proxy::ProxyCmd::Client(proxy::ClientCmd::Create { name, .. })) => {
             Command::Proxy(proxy::ProxyCmd::Client(proxy::ClientCmd::Create {
