@@ -266,7 +266,7 @@ The VM needs GNU tar for pull, and git (installed by push when missing).
 
 `secret create NAME` takes the value from `--from-literal`, `--from-file` or
 stdin. `--permissions` (default 0600), `--uid` and `--gid` set the file in the
-guest under /run/slicer/secrets. `secret list -v` shows size, permissions and
+guest under /run/dicer/secrets. `secret list -v` shows size, permissions and
 ownership. `secret update NAME` needs a new value; ownership not given on the
 command line is kept.
 
@@ -381,6 +381,8 @@ what it needs when it starts.
 - `vm top` prints one table and exits.
 - `vm cp` has no `.slicerignore` support; the agent launchers read
   `.dicerignore` or `.slicerignore` when copying a workspace.
+- Secrets appear in the guest under /run/dicer/secrets, not
+  /run/slicer/secrets, and there is no link from the old path.
 - `vm exec --tty` runs over the shell WebSocket with DicerVM-only query
   parameters, so it needs the DicerVM guest agent.
 - `ca init` and `ca issue` keep the CA in the daemon's state directory

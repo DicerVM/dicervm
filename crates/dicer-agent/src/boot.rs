@@ -61,7 +61,7 @@ impl Default for BootTarget {
 pub struct BootPaths {
     /// `/etc`: hostname, hosts, resolv.conf, machine-id, ssh/.
     pub etc: PathBuf,
-    /// `/run/slicer/secrets`.
+    /// `/run/dicer/secrets`.
     pub secrets_dir: PathBuf,
     /// Userdata output log.
     pub userdata_log: PathBuf,

@@ -121,6 +121,7 @@ RUN set -eux; \
         motd-news.timer e2scrub_all.timer e2scrub_reap.service fstrim.timer
 
 COPY --from=agent /out/dicer-agent /usr/local/bin/dicer-agent
+# The SlicerVM Go SDK runs /usr/local/bin/slicer-agent for chunked copies.
 RUN ln -s dicer-agent /usr/local/bin/slicer-agent
 
 COPY --from=kernel /boot/vmlinux /boot/vmlinux

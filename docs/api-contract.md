@@ -233,7 +233,8 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
 | `DELETE /secrets/{name}` | 200 |
 
 `data` is **base64**; invalid base64 gets 400. Secrets are granted per VM with the
-`secrets` field on create or fork. They appear in the guest under `/run/slicer/secrets/<name>`.
+`secrets` field on create or fork. They appear in the guest under `/run/dicer/secrets/<name>`
+(SlicerVM uses `/run/slicer/secrets`; DicerVM keeps no link to it).
 
 ---
 

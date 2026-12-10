@@ -61,10 +61,10 @@ func TestSecrets(t *testing.T) {
 		t.Errorf("listed secret = %+v, want size %d perms 0640", *s, len(value))
 	}
 
-	// A VM granted the secret sees it under /run/slicer/secrets.
+	// A VM granted the secret sees it under /run/dicer/secrets.
 	if realGuest() {
 		vm := createVM(t, c, slicer.SlicerCreateNodeRequest{Secrets: []string{name}})
-		path := "/run/slicer/secrets/" + name
+		path := "/run/dicer/secrets/" + name
 		if got := sh(t, c, vm.Hostname, "cat "+path); got != value {
 			t.Errorf("guest %s = %q, want %q", path, got, value)
 		}
