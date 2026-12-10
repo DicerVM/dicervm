@@ -21,6 +21,7 @@ import (
 //	SLICER_TOKEN       bearer token (or SLICER_TOKEN_FILE)
 //	SLICER_HOST_GROUP  host group to launch VMs in (default sbox)
 //	DICER_LIFECYCLE=1  enable the pause/shutdown/commit/suspend tests
+//	DICER_PROXY=1      enable the egress proxy admin test (needs `dicer proxy up`)
 //	DICER_RUNTIME=local skip checks that need a real guest OS (default
 //	                   user, secrets mount, slicer-agent upload helper)
 

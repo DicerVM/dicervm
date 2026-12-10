@@ -111,6 +111,9 @@ example `dicer vm exec vm-1 --uid 0 -- dicer-agent ca list`. `ca install`
 without files fetches the group's CAs from the host again. Restart
 long-running programs after a change so they reload the trust store.
 
+The same CA is used by the egress proxy, `dicer proxy up`, to intercept
+HTTPS from the group's VMs; see docs/proxy.md.
+
 ## Macvtap networking
 
 `network.mode: macvtap` puts a host group's VMs directly on the LAN of a host

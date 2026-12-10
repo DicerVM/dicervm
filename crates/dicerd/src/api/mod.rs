@@ -1,6 +1,7 @@
 //! The SlicerVM-compatible REST API.
 
 mod commits;
+pub mod egress;
 mod nodes;
 mod proxy;
 mod secrets;
@@ -68,7 +69,7 @@ pub fn router(api: Api) -> Router {
         .route("/vm/{host}/shell", get(proxy::shell))
         .route("/vm/{host}/forward", get(proxy::forward))
         .route("/vm/{host}/{*rest}", any(proxy::agent))
-        .route("/proxy/v1/{*rest}", any(not_implemented))
+        .route("/proxy/v1/{*rest}", any(egress::broker))
         .layer(middleware::from_fn_with_state(api.clone(), auth))
         .with_state(api)
 }
@@ -134,13 +135,6 @@ async fn daemon_shutdown(State(api): State<Api>) -> impl IntoResponse {
     (
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"message": "shutting down"})),
-    )
-}
-
-async fn not_implemented() -> ApiError {
-    ApiError::new(
-        StatusCode::NOT_IMPLEMENTED,
-        "the egress proxy API is not implemented",
     )
 }
 

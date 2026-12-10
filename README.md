@@ -17,6 +17,8 @@ Crates:
 - dicer-image: image pulls and root disks through containerd
 - dicer-net: bridges, TAP devices, IP allocation and NAT
 - dicer-vmm: Firecracker process management
+- dicer-proxy: egress proxy with per-VM allow rules and credential
+  injection (docs/proxy.md)
 - dicerd: the daemon and HTTP API
 
 Build with `cargo build --release`. Running VMs requires root, /dev/kvm,

@@ -17,6 +17,7 @@ dicer-agent = { path = "../dicer-agent" }
 dicer-vmm = { path = "../dicer-vmm" }
 dicer-net = { path = "../dicer-net" }
 dicer-image = { path = "../dicer-image" }
+dicer-proxy = { path = "../dicer-proxy" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -50,6 +51,7 @@ globset = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
 x509-parser = "0.18"
 time = "0.3"
+ipnet = "2"
 
 [dev-dependencies]
 tempfile.workspace = true
