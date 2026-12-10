@@ -205,8 +205,18 @@ impl ImageService {
     /// Creates the writable snapshot `key` on top of the image and returns its
     /// block device. Returns the existing disk when `key` was already
     /// prepared from the same image.
-    pub async fn prepare_root_disk(&self, img: &PulledImage, key: &str) -> Result<RootDisk> {
-        self.prepare(key, &img.chain_id).await
+    ///
+    /// `size` (bytes, 0 for the snapshotter's default) is the smallest size
+    /// the disk may have; see `resize.rs`. A disk is never smaller than the
+    /// filesystem on it, and a `size` below the snapshotter's base size is an
+    /// error for a new disk.
+    pub async fn prepare_root_disk(
+        &self,
+        img: &PulledImage,
+        key: &str,
+        size: u64,
+    ) -> Result<RootDisk> {
+        self.prepare(key, &img.chain_id, size).await
     }
 
     /// Removes the root disk `key` and its lease. Succeeds when it does not
@@ -271,10 +281,12 @@ impl ImageService {
     }
 
     /// Creates the writable snapshot `key` on top of the committed snapshot
-    /// `name` and returns its block device.
-    pub async fn prepare_from_commit(&self, name: &str, key: &str) -> Result<RootDisk> {
+    /// `name` and returns its block device. `size` is as for
+    /// [`prepare_root_disk`](Self::prepare_root_disk); the disk keeps the
+    /// commit's size when that is larger.
+    pub async fn prepare_from_commit(&self, name: &str, key: &str, size: u64) -> Result<RootDisk> {
         validate_name("commit name", name)?;
-        self.prepare(key, &commit_snapshot_name(name)).await
+        self.prepare(key, &commit_snapshot_name(name), size).await
     }
 
     /// Removes the committed snapshot `name` and its lease. Succeeds when it
@@ -338,7 +350,7 @@ impl ImageService {
 
     // ---- internals -------------------------------------------------------
 
-    async fn prepare(&self, key: &str, parent: &str) -> Result<RootDisk> {
+    async fn prepare(&self, key: &str, parent: &str, size: u64) -> Result<RootDisk> {
         validate_name("root disk key", key)?;
         let lease = disk_lease_id(key);
         let snapshot = disk_snapshot_key(key);
@@ -355,6 +367,7 @@ impl ImageService {
                 Some(&lease),
             )?)
             .await;
+        let fresh = res.is_ok();
         let mounts = match res {
             Ok(r) => r.into_inner().mounts,
             Err(s) if s.code() == Code::AlreadyExists => {
@@ -406,9 +419,25 @@ impl ImageService {
                 options: m.options,
             })
             .collect();
+        let device = mounts_to_device(&self.cfg.snapshotter, &mounts)?;
+        let snapshotter = self.cfg.snapshotter.clone();
+        let dev = device.clone();
+        let sized = tokio::task::spawn_blocking(move || {
+            crate::resize::ensure_size(&snapshotter, &dev, size, fresh)
+        })
+        .await
+        .context("resize task panicked")
+        .and_then(|r| r)
+        .with_context(|| format!("sizing root disk {key}"));
+        if let Err(e) = sized {
+            if fresh && let Err(re) = self.remove_root_disk(key).await {
+                tracing::warn!("remove root disk {key}: {re:#}");
+            }
+            return Err(e);
+        }
         Ok(RootDisk {
             key: key.to_owned(),
-            device: mounts_to_device(&self.cfg.snapshotter, &mounts)?,
+            device,
         })
     }
 

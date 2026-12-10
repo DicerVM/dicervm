@@ -21,6 +21,7 @@ mod layers;
 mod manifest;
 mod mounts;
 mod reference;
+mod resize;
 mod service;
 
 pub use digest::chain_id;
@@ -28,6 +29,7 @@ pub use layers::{NotFound, find_in_layers, normalize_path, resolve_symlink};
 pub use manifest::{host_arch, oci_arch};
 pub use mounts::{MountInfo, mounts_to_device};
 pub use reference::normalize_reference;
+pub use resize::TooSmall;
 pub use service::ImageService;
 pub use service::admin::{
     DiskInfo, ImageInfo, SnapshotInfo, SnapshotKind, disk_key, snapshot_users,

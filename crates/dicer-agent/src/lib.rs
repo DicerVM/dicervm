@@ -15,6 +15,7 @@ pub mod fs;
 pub mod health;
 pub mod process;
 pub mod proxy;
+pub mod rootfs;
 pub mod shell;
 pub mod state;
 pub mod stats;

@@ -265,22 +265,36 @@ impl Runtime for FirecrackerRuntime {
 
     async fn launch(&self, spec: LaunchSpec) -> anyhow::Result<Arc<dyn Instance>> {
         let image = self.cfg.image_for(&spec.group);
+        let size = spec.group.storage_size_bytes()?;
         let disk = match &spec.disk {
             DiskSource::Image(reference) => {
                 let img = self.image(reference).await?;
-                match self.images.prepare_root_disk(&img, &spec.hostname).await {
+                match self
+                    .images
+                    .prepare_root_disk(&img, &spec.hostname, size)
+                    .await
+                {
                     Ok(d) => d,
+                    Err(e) if e.chain().any(|c| c.is::<dicer_image::TooSmall>()) => {
+                        return Err(e);
+                    }
                     Err(e) => {
                         // `dicer image remove` may have removed the cached
                         // image: pull it again and retry once.
                         tracing::warn!("prepare root disk: {e:#}; pulling {reference} again");
                         self.pulled.lock().await.remove(reference);
                         let img = self.image(reference).await?;
-                        self.images.prepare_root_disk(&img, &spec.hostname).await?
+                        self.images
+                            .prepare_root_disk(&img, &spec.hostname, size)
+                            .await?
                     }
                 }
             }
-            DiskSource::Commit(id) => self.images.prepare_from_commit(id, &spec.hostname).await?,
+            DiskSource::Commit(id) => {
+                self.images
+                    .prepare_from_commit(id, &spec.hostname, size)
+                    .await?
+            }
         };
         let kernel = self.kernel(&image).await?;
 
@@ -379,8 +393,11 @@ impl Runtime for FirecrackerRuntime {
     async fn commit_disk(&self, hostname: &str, commit_id: &str) -> anyhow::Result<()> {
         self.images.commit_root_disk(hostname, commit_id).await?;
         // Committing consumes the VM's active snapshot; give it a fresh one on
-        // top of the commit so the source VM can still be relaunched.
-        self.images.prepare_from_commit(commit_id, hostname).await?;
+        // top of the commit so the source VM can still be relaunched. It is
+        // sized to the commit's filesystem; launch applies storage_size.
+        self.images
+            .prepare_from_commit(commit_id, hostname, 0)
+            .await?;
         Ok(())
     }
 
@@ -420,7 +437,7 @@ impl Runtime for FirecrackerRuntime {
             .map_err(before)?;
         let disk = self
             .images
-            .prepare_from_commit(commit_id, hostname)
+            .prepare_from_commit(commit_id, hostname, 0)
             .await
             .map_err(after)?;
         inst.swap_root_disk(&disk.device).await.map_err(after)?;

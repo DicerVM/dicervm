@@ -314,9 +314,12 @@ uses before it is printed. Flags:
 - `--graceful-shutdown=false` writes `graceful_shutdown: false`.
   `--shutdown-timeout 90s` writes `shutdown_timeout`.
 
-`--storage` other than devmapper, `--storage-size`, `--min` and `--ca` are
-rejected with an error: DicerVM always keeps disks in containerd's devmapper
-snapshotter and has no minimal image or CA support.
+- `--storage-size SIZE` (e.g. 25G) writes `storage_size`; see "Root disk
+  size" in running.md.
+
+`--storage` other than devmapper, `--min` and `--ca` are rejected with an
+error: DicerVM always keeps disks in containerd's devmapper snapshotter and
+has no minimal image or CA support.
 
 ## service generate
 
