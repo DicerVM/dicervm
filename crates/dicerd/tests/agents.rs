@@ -436,6 +436,12 @@ fn claude_workspace_copy_with_rm() {
     let secrets = e.json(&["proxy", "secret", "list", "--json"]);
     assert_eq!(secrets[0]["name"], "dicer-claude");
     assert_eq!(secrets[0]["type"], "oauth-claude");
+
+    // Later launches without login options use the file adopted last, and
+    // do not hand it over again while it is unchanged.
+    let (out, err) = e.ok(&["claude", "--no-install"]);
+    assert!(out.contains("Provisioned VM"), "{out}");
+    assert!(!err.contains("Stored proxy secret"), "{err}");
 }
 
 #[test]

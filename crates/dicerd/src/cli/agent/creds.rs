@@ -31,12 +31,25 @@ impl Credential {
 
     /// Whether this exact value was handed to the proxy before.
     pub fn adopted_before(&self) -> bool {
-        std::fs::read_to_string(&self.hash_file).is_ok_and(|h| h.trim() == self.hash())
+        read_adopted(&self.hash_file).is_some_and(|(h, _)| h == self.hash())
     }
 
+    /// Record the hash and the file it came from, which later launches
+    /// use when no login is given.
     pub fn mark_adopted(&self) -> anyhow::Result<()> {
-        write_private(&self.hash_file, format!("{}\n", self.hash()).as_bytes())
+        write_private(
+            &self.hash_file,
+            format!("{} {}\n", self.hash(), self.path.display()).as_bytes(),
+        )
     }
+}
+
+/// `HASH PATH` from the adopted record.
+fn read_adopted(f: &Path) -> Option<(String, PathBuf)> {
+    let text = std::fs::read_to_string(f).ok()?;
+    let line = text.lines().next()?;
+    let (h, p) = line.split_once(' ').unwrap_or((line, ""));
+    Some((h.to_string(), PathBuf::from(p)))
 }
 
 fn hex(b: &[u8]) -> String {
@@ -90,12 +103,24 @@ pub struct Options<'a> {
     pub credentials: Option<&'a Path>,
     /// Adopt the agent's live file on the host.
     pub adopt_host: bool,
+    /// Run a login when there is none (otherwise return None).
+    pub interactive: bool,
 }
 
 /// Find or create the credential for `spec`.
-pub async fn obtain(spec: &Spec, p: &ProxySpec, o: &Options<'_>) -> anyhow::Result<Credential> {
+/// Without options, the dedicated login is used, or else the file adopted
+/// last time (from `--credentials`), or else a new login is made.
+pub async fn obtain(
+    spec: &Spec,
+    p: &ProxySpec,
+    o: &Options<'_>,
+) -> anyhow::Result<Option<Credential>> {
     let dir = login_dir(spec.name)?;
-    let hash_file = dir.join("adopted.sha256");
+    let hash_file = dir.join("adopted");
+    let dedicated = dir.join(p.login_file);
+    let previous = read_adopted(&hash_file)
+        .map(|(_, p)| p)
+        .filter(|f| f.is_file() && *f != dedicated);
     let (path, state) = if let Some(f) = o.credentials {
         (f.to_path_buf(), None)
     } else if o.adopt_host {
@@ -106,9 +131,14 @@ pub async fn obtain(spec: &Spec, p: &ProxySpec, o: &Options<'_>) -> anyhow::Resu
             spec.title
         );
         (f, None)
+    } else if let Some(prev) = previous.filter(|_| !o.login && !dedicated.exists()) {
+        (prev, None)
     } else {
-        let f = dir.join(p.login_file);
+        let f = dedicated;
         if o.login || !f.exists() {
+            if !o.interactive {
+                return Ok(None);
+            }
             private_dir(&dir)?;
             login(spec, p, &dir).await?;
             if !f.exists() {
@@ -133,12 +163,12 @@ pub async fn obtain(spec: &Spec, p: &ProxySpec, o: &Options<'_>) -> anyhow::Resu
     if o.credentials.is_some() || o.adopt_host {
         private_dir(&dir)?;
     }
-    Ok(Credential {
+    Ok(Some(Credential {
         path,
         value,
         claude_state: state,
         hash_file,
-    })
+    }))
 }
 
 fn have(program: &str) -> bool {

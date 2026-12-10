@@ -118,7 +118,8 @@ Where the login comes from:
   refresh token, so a login of its own keeps the agent on the host logged
   in. `--login` logs in again.
 - `--credentials FILE` adopts a credentials file in the format the proxy
-  type takes.
+  type takes. Later launches without login flags keep using that file
+  while there is no login of its own.
 - `--adopt-host-credentials` adopts the agent's own login on the host
   (`~/.codex/auth.json`, `~/.claude/.credentials.json`,
   `~/.local/share/opencode/auth.json`). Once the proxy refreshes it, the

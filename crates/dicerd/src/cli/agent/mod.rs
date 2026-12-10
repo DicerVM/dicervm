@@ -260,9 +260,11 @@ pub async fn run(c: &Client, spec: &Spec, a: &AgentArgs) -> anyhow::Result<i32> 
                     login: a.login,
                     credentials: a.credentials.as_deref(),
                     adopt_host: a.adopt_host_credentials,
+                    interactive: true,
                 },
             )
-            .await?;
+            .await?
+            .context("no credentials")?;
             egress::adopt(c, spec, p, &cred).await?;
             Some(Egress { p, info, ip, cred })
         }
@@ -716,11 +718,15 @@ async fn reattach(
                         login: a.login,
                         credentials: a.credentials.as_deref(),
                         adopt_host: a.adopt_host_credentials,
+                        interactive: false,
                     },
                 )
                 .await?;
-                egress::adopt(c, spec, p, &cred).await?;
-                write_placeholders(c, spec, a, &host, &home, &cred, false).await?;
+                // Without a login on this host the proxy keeps what it has.
+                if let Some(cred) = cred {
+                    egress::adopt(c, spec, p, &cred).await?;
+                    write_placeholders(c, spec, a, &host, &home, &cred, false).await?;
+                }
             }
             Ok(false) => {}
             Err(e) => eprintln!("Warning: the egress proxy is not reachable: {e:#}"),
