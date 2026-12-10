@@ -104,19 +104,20 @@ pub async fn fork(
         .read(|s| s.commits.get(&id).filter(|c| !c.deleted).cloned())
         .ok_or_else(|| ApiError::not_found(format!("commit {id} not found")))?;
 
-    let tags = match (req.tag_mode.as_deref(), req.tags) {
+    // Inherited tags never carry the source's friendly name (two VMs would share
+    // it); a `name=` tag in the request is kept.
+    let inherited = c
+        .tags_of_source
+        .iter()
+        .filter(|t| !t.starts_with("name="))
+        .cloned();
+    let tags: Vec<String> = match (req.tag_mode.as_deref(), req.tags) {
         (Some("replace"), Some(t)) => t,
         (Some("replace"), None) => vec![],
-        (None | Some("append") | Some(""), Some(t)) => {
-            c.tags_of_source.iter().cloned().chain(t).collect()
-        }
-        (None | Some("append") | Some(""), None) => c.tags_of_source.clone(),
+        (None | Some("append") | Some(""), Some(t)) => inherited.chain(t).collect(),
+        (None | Some("append") | Some(""), None) => inherited.collect(),
         (Some(m), _) => return Err(ApiError::bad_request(format!("invalid tag_mode {m:?}"))),
     };
-    let tags: Vec<String> = tags
-        .into_iter()
-        .filter(|t| !t.starts_with("name="))
-        .collect();
     let mut network = c.network.clone();
     if let Some(n) = req.network {
         let ov = network.get_or_insert_with(NetworkPolicyOverride::default);

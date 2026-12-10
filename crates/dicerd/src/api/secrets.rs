@@ -9,7 +9,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use dicer_agent::error::ApiError;
-use dicer_types::secret::{CreateSecretRequest, Secret, UpdateSecretRequest};
+use dicer_types::secret::{CreateSecretRequest, Secret};
 
 fn valid_name(n: &str) -> bool {
     !n.is_empty()
@@ -84,27 +84,47 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(to_api(&rec))))
 }
 
+/// `PATCH /secrets/{name}` body. Omitted fields keep their current values (the
+/// Go SDK always sends `data`; other clients may update only metadata).
+#[derive(serde::Deserialize)]
+pub struct SecretPatch {
+    #[serde(default)]
+    data: Option<String>,
+    #[serde(default)]
+    permissions: Option<String>,
+    #[serde(default)]
+    uid: Option<u32>,
+    #[serde(default)]
+    gid: Option<u32>,
+}
+
 pub async fn update(
     State(api): State<Api>,
     Path(name): Path<String>,
-    Json(req): Json<UpdateSecretRequest>,
+    Json(req): Json<SecretPatch>,
 ) -> Result<Json<Secret>, ApiError> {
     let mut rec = api
         .mgr
         .store
         .read(|s| s.secrets.get(&name).cloned())
         .ok_or_else(|| ApiError::not_found(format!("secret {name} not found")))?;
-    let data = B64
-        .decode(req.data.trim())
-        .map_err(|_| ApiError::bad_request("data must be base64"))?;
-    write_atomic(&api.mgr.secret_file(&name), &data, 0o600)
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-    rec.size = data.len() as i64;
-    if !req.permissions.is_empty() {
-        rec.permissions = perms(&req.permissions)?;
+    if let Some(data) = &req.data {
+        let data = B64
+            .decode(data.trim())
+            .map_err(|_| ApiError::bad_request("data must be base64"))?;
+        write_atomic(&api.mgr.secret_file(&name), &data, 0o600)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        rec.size = data.len() as i64;
     }
-    rec.uid = req.uid;
-    rec.gid = req.gid;
+    if let Some(p) = req.permissions.as_deref().filter(|p| !p.is_empty()) {
+        rec.permissions = perms(p)?;
+    }
+    if let Some(uid) = req.uid {
+        rec.uid = uid;
+    }
+    if let Some(gid) = req.gid {
+        rec.gid = gid;
+    }
     rec.modified_at = Utc::now();
     api.mgr
         .store
