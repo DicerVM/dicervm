@@ -75,7 +75,7 @@ fn env(addr: SocketAddr) -> Env {
     std::fs::create_dir_all(root.join("home")).unwrap();
     let paths = BootPaths {
         etc: root.join("etc"),
-        secrets_dir: root.join("run/slicer/secrets"),
+        secrets_dir: root.join("run/dicer/secrets"),
         userdata_log: root.join("log/userdata.log"),
         set_kernel_hostname: false,
         user: Some(RunAs {
@@ -173,13 +173,13 @@ async fn boot_applies_config_and_runs_userdata_once() {
     assert_eq!(mode(root.join("home/.ssh")), 0o700);
 
     // secrets
-    let sd = root.join("run/slicer/secrets");
+    let sd = root.join("run/dicer/secrets");
     assert_eq!(read(sd.join("api-key")), "s3cret");
     assert_eq!(mode(sd.join("api-key")), 0o640);
     assert_eq!(read(sd.join("token")), "tok");
     assert_eq!(mode(sd.join("token")), 0o600);
     assert_eq!(mode(&sd), 0o755);
-    assert!(!root.join("run/slicer/escape").exists());
+    assert!(!root.join("run/dicer/escape").exists());
     assert_eq!(std::fs::read_dir(&sd).unwrap().count(), 2);
 
     // CA certificates

@@ -739,6 +739,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "containerd-client",
+ "dicer-types",
  "flate2",
  "oci-spec",
  "serde_json",

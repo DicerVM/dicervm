@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+dicer-types.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde_json.workspace = true

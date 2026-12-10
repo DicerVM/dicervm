@@ -316,6 +316,31 @@ fn two() -> u32 {
     2
 }
 
+/// Parses a size such as `25G`, `25GB`, `25GiB`, `512M` or `1073741824`.
+/// Units are powers of 1024 (as containerd's `base_image_size`): K, M, G, T,
+/// optionally followed by `B` or `iB`.
+pub fn parse_size(s: &str) -> anyhow::Result<u64> {
+    let t = s.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: u64 = num.parse().with_context(|| format!("invalid size {s:?}"))?;
+    let unit = unit.trim().to_ascii_uppercase();
+    let unit = unit
+        .strip_suffix("IB")
+        .or_else(|| unit.strip_suffix('B'))
+        .unwrap_or(&unit);
+    let shift = match unit {
+        "" => 0,
+        "K" => 10,
+        "M" => 20,
+        "G" => 30,
+        "T" => 40,
+        _ => bail!("invalid size {s:?}: use a number with K, M, G or T"),
+    };
+    n.checked_mul(1 << shift)
+        .with_context(|| format!("size {s:?} is too large"))
+}
+
 impl HostGroupConfig {
     /// RAM per VM in bytes; `ram_bytes`, `ram_mb` and `ram_gb` are alternatives
     /// (default 4 GiB).
@@ -329,6 +354,16 @@ impl HostGroupConfig {
         } else {
             4 << 30
         }
+    }
+
+    /// Root disk size in bytes from `storage_size`; 0 when unset (the devmapper
+    /// pool's `base_image_size`).
+    pub fn storage_size_bytes(&self) -> anyhow::Result<u64> {
+        if self.storage_size.trim().is_empty() {
+            return Ok(0);
+        }
+        parse_size(&self.storage_size)
+            .with_context(|| format!("host group {}: storage_size", self.name))
     }
 
     pub fn network_spec(&self) -> anyhow::Result<NetworkSpec> {
@@ -468,6 +503,7 @@ impl Config {
                     g.storage
                 );
             }
+            g.storage_size_bytes()?;
             if let Some(p) = &g.proxy {
                 p.validate()
                     .with_context(|| format!("host group {}: proxy", g.name))?;
@@ -578,9 +614,32 @@ config:
         let g = &cfg.host_groups[0];
         assert_eq!(g.count, 0);
         assert_eq!(g.ram_bytes(), 4 << 30);
+        assert_eq!(g.storage_size_bytes().unwrap(), 25 << 30);
         assert_eq!(g.persistent, Some(true));
         assert_eq!(cfg.api.port, 8080);
         assert!(cfg.api.auth.enabled);
+    }
+
+    #[test]
+    fn sizes() {
+        for (s, n) in [
+            ("25G", 25u64 << 30),
+            ("25GB", 25 << 30),
+            ("25gib", 25 << 30),
+            (" 512M ", 512 << 20),
+            ("1T", 1 << 40),
+            ("4096", 4096),
+            ("8 KiB", 8 << 10),
+        ] {
+            assert_eq!(parse_size(s).unwrap(), n, "{s}");
+        }
+        for bad in ["", "G", "1.5G", "-1G", "10X", "99999999999T"] {
+            assert!(parse_size(bad).is_err(), "{bad}");
+        }
+        assert!(
+            Config::parse("config:\n  host_groups:\n    - name: a\n      storage_size: lots\n")
+                .is_err()
+        );
     }
 
     #[test]

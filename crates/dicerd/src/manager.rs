@@ -554,10 +554,13 @@ impl Manager {
         if let Err(e) = self.boot_with_disk(&vm, new.memory, new.disk).await {
             tracing::error!("{}: launch failed: {e:#}", rec.hostname);
             let _ = self.destroy(&vm, false).await;
-            return Err(ApiError::internal(format!(
-                "launch {}: {e:#}",
-                rec.hostname
-            )));
+            let msg = format!("launch {}: {e:#}", rec.hostname);
+            // A storage_size below the base disk size is a request problem.
+            return Err(if e.chain().any(|c| c.is::<dicer_image::TooSmall>()) {
+                ApiError::bad_request(msg)
+            } else {
+                ApiError::internal(msg)
+            });
         }
         Ok(self.create_response(&rec))
     }

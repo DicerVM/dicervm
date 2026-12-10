@@ -61,7 +61,7 @@ impl Default for BootTarget {
 pub struct BootPaths {
     /// `/etc`: hostname, hosts, resolv.conf, machine-id, ssh/.
     pub etc: PathBuf,
-    /// `/run/slicer/secrets`.
+    /// `/run/dicer/secrets`.
     pub secrets_dir: PathBuf,
     /// Userdata output log.
     pub userdata_log: PathBuf,
@@ -230,6 +230,14 @@ pub fn clear_userdata_result(state: &AppState) {
 
 /// The boot routine, run in the background by `serve`.
 pub async fn run(boot: Arc<Boot>, state: AppState) {
+    // Only inside a VM: the disk may be larger than the image's filesystem.
+    if matches!(boot.target, BootTarget::Vsock { .. }) {
+        let r = tokio::task::spawn_blocking(crate::rootfs::grow_root)
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        step("root filesystem", r);
+    }
     let cfg = match boot.fetch_config().await {
         Ok(c) => c,
         Err(e) => {

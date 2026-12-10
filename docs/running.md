@@ -48,6 +48,28 @@ For development without root or KVM, `dicer up --runtime local` runs each
 "VM" as an in-process agent on the host. Commands run as the daemon's user
 with no isolation.
 
+## Root disk size
+
+containerd's devmapper snapshotter creates every disk at the pool's
+`base_image_size` (10GB with scripts/setup-devmapper.sh). A host group's
+`storage_size` (e.g. `25G`; K, M, G and T are powers of 1024) makes its VMs'
+disks larger:
+
+- The daemon grows the thin device by reloading its device-mapper table,
+  every time it hands the disk to a VM, because containerd activates devices
+  at the base size again after a reboot.
+- The guest agent grows an ext4 root filesystem online to fill the disk at
+  boot (`EXT4_IOC_RESIZE_FS`, as `resize2fs` does). Other filesystems are
+  left alone.
+- A `storage_size` below `base_image_size` fails the create: disks cannot
+  shrink. Lowering `storage_size` later leaves existing disks as they are.
+- Commits and forks keep the size of the disk they came from, or grow to
+  `storage_size` when that is larger.
+
+Blocks are only allocated in the pool when the guest writes them, so a large
+`storage_size` costs nothing until it is used; keep the pool's data size in
+mind when the disks fill up.
+
 ## Stopping VMs
 
 `graceful_shutdown` (default true) and `shutdown_timeout` (default `1m`) under

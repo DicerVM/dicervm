@@ -81,14 +81,14 @@ async fn root_disk_lifecycle() {
     let _ = svc.remove_commit(commit).await;
     let _ = svc.remove_root_disk(disk).await;
 
-    let rd = svc.prepare_root_disk(&img, disk).await.unwrap();
+    let rd = svc.prepare_root_disk(&img, disk, 0).await.unwrap();
     assert_eq!(rd.key, disk);
     assert!(rd.device.exists(), "{rd:?}");
     // Preparing again returns the same disk.
-    assert_eq!(svc.prepare_root_disk(&img, disk).await.unwrap(), rd);
+    assert_eq!(svc.prepare_root_disk(&img, disk, 0).await.unwrap(), rd);
 
     svc.commit_root_disk(disk, commit).await.unwrap();
-    let rd2 = svc.prepare_from_commit(commit, disk2).await.unwrap();
+    let rd2 = svc.prepare_from_commit(commit, disk2, 0).await.unwrap();
     assert!(rd2.device.exists(), "{rd2:?}");
 
     // The commit cannot go while a disk depends on it.
@@ -99,5 +99,40 @@ async fn root_disk_lifecycle() {
     svc.remove_commit(commit).await.unwrap();
     svc.remove_commit(commit).await.unwrap();
     // The committed disk's key is gone already; removal is still fine.
+    svc.remove_root_disk(disk).await.unwrap();
+}
+
+fn device_size(p: &std::path::Path) -> u64 {
+    use std::io::{Seek, SeekFrom};
+    std::fs::File::open(p)
+        .unwrap()
+        .seek(SeekFrom::End(0))
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "needs root, containerd and a devmapper thin pool; see the module docs"]
+async fn root_disk_sizes() {
+    let svc = ImageService::connect(config()).await.unwrap();
+    let img = svc.pull(&image()).await.unwrap();
+    let disk = "it-size";
+    let _ = svc.remove_root_disk(disk).await;
+
+    let base = {
+        let rd = svc.prepare_root_disk(&img, disk, 0).await.unwrap();
+        let s = device_size(&rd.device);
+        svc.remove_root_disk(disk).await.unwrap();
+        s
+    };
+    // Below the base size: refused, and nothing is left behind.
+    assert!(svc.prepare_root_disk(&img, disk, base / 2).await.is_err());
+    let rd = svc
+        .prepare_root_disk(&img, disk, base + (1 << 30))
+        .await
+        .unwrap();
+    assert_eq!(device_size(&rd.device), base + (1 << 30));
+    // An existing disk keeps its size when asked for less.
+    svc.prepare_root_disk(&img, disk, base).await.unwrap();
+    assert_eq!(device_size(&rd.device), base + (1 << 30));
     svc.remove_root_disk(disk).await.unwrap();
 }

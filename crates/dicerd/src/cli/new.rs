@@ -137,8 +137,9 @@ pub struct NewArgs {
     /// Not supported: DicerVM always uses devmapper.
     #[arg(long, hide = true)]
     pub storage: Option<String>,
-    /// Not supported: devmapper disks take the size of the image's snapshot.
-    #[arg(long, hide = true)]
+    /// Root disk size, e.g. 25G (default: the devmapper pool's
+    /// base_image_size). Disks cannot be smaller than that.
+    #[arg(long)]
     pub storage_size: Option<String>,
     /// Not supported.
     #[arg(long, hide = true)]
@@ -175,6 +176,8 @@ struct GroupOut {
     count: u32,
     vcpu: u32,
     ram_gb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    storage_size: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     persistent: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -343,10 +346,8 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
              snapshotter (set it up with scripts/setup-devmapper.sh)"
         );
     }
-    if a.storage_size.is_some() {
-        bail!(
-            "--storage-size is not supported: devmapper disks are the size of the image's snapshot"
-        );
+    if let Some(s) = &a.storage_size {
+        dicerd::config::parse_size(s).context("--storage-size")?;
     }
     if a.min {
         bail!(
@@ -509,6 +510,7 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
                 count: a.count,
                 vcpu: a.cpu,
                 ram_gb: a.ram,
+                storage_size: a.storage_size.as_ref().map(|s| s.trim().to_string()),
                 persistent: a.persistent,
                 userdata,
                 dns_servers,
@@ -843,7 +845,7 @@ mod tests {
         for argv in [
             &["g", "--storage", "image"][..],
             &["g", "--storage=zfs"],
-            &["g", "--storage-size", "25G"],
+            &["g", "--storage-size", "lots"],
             &["g", "--min"],
             &["g", "--ca"],
             &["bad_name"],
@@ -864,5 +866,8 @@ mod tests {
         assert_eq!(load(&yaml).host_groups[0].persistent, Some(false));
         // devmapper is what DicerVM uses anyway.
         render(&args(&["g", "--storage", "devmapper"]), vec![]).unwrap();
+        let y = render(&args(&["g", "--storage-size", "25G"]), vec![]).unwrap();
+        let cfg = dicerd::config::Config::parse(&y).unwrap();
+        assert_eq!(cfg.host_groups[0].storage_size_bytes().unwrap(), 25 << 30);
     }
 }

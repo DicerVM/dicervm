@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 pub const BOOT_PORT: u32 = 1025;
 /// vsock port the guest agent listens on.
 pub const AGENT_PORT: u32 = 1024;
-/// Guest directory secrets are written to (SlicerVM-compatible path).
-pub const SECRETS_DIR: &str = "/run/slicer/secrets";
+/// Guest directory secrets are written to (SlicerVM uses /run/slicer/secrets).
+pub const SECRETS_DIR: &str = "/run/dicer/secrets";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
