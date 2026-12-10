@@ -20,7 +20,10 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::process::{Child, Command};
+use tokio::{
+    process::{Child, Command},
+    sync::watch,
+};
 
 /// Guest CID used for every VM (each VM has its own vsock device, so CIDs don't clash).
 pub const GUEST_CID: u32 = 3;
@@ -52,6 +55,8 @@ pub struct VmSpec {
     pub console_log: PathBuf,
     /// Track dirty pages so memory snapshots can be taken later.
     pub track_dirty_pages: bool,
+    /// Run the VMM inside this network namespace (e.g. `/run/netns/dicer-vm1`).
+    pub netns: Option<PathBuf>,
 }
 
 impl VmSpec {
@@ -83,9 +88,35 @@ pub fn boot_args(ip_arg: Option<&str>, extra: &[&str]) -> String {
 
 /// A running Firecracker process with a configured VM.
 pub struct Machine {
-    child: Child,
+    pid: Option<u32>,
+    exited: watch::Receiver<Option<std::process::ExitStatus>>,
     vm: Vm,
     pub spec: VmSpec,
+}
+
+/// Reap the child in the background and publish its exit status.
+fn watch_exit(
+    mut child: Child,
+) -> (
+    Option<u32>,
+    watch::Receiver<Option<std::process::ExitStatus>>,
+) {
+    let pid = child.id();
+    let (tx, rx) = watch::channel(None);
+    tokio::spawn(async move {
+        let status = child.wait().await.ok();
+        tx.send_replace(status.or(Some(std::os::unix::process::ExitStatusExt::from_raw(0))));
+    });
+    (pid, rx)
+}
+
+fn kill_pid(pid: Option<u32>) {
+    if let Some(pid) = pid {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
 }
 
 async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result<Child> {
@@ -186,7 +217,15 @@ impl Machine {
             });
         }
         match b.start().await {
-            Ok(vm) => Ok(Self { child, vm, spec }),
+            Ok(vm) => {
+                let (pid, exited) = watch_exit(child);
+                Ok(Self {
+                    pid,
+                    exited,
+                    vm,
+                    spec,
+                })
+            }
             Err(e) => {
                 let _ = child.kill().await;
                 Err(anyhow::anyhow!("configure firecracker: {e}"))
@@ -212,7 +251,15 @@ impl Machine {
             network_overrides: vec![],
         };
         match firecracker::sdk::restore(spec.api_socket(), params).await {
-            Ok(vm) => Ok(Self { child, vm, spec }),
+            Ok(vm) => {
+                let (pid, exited) = watch_exit(child);
+                Ok(Self {
+                    pid,
+                    exited,
+                    vm,
+                    spec,
+                })
+            }
             Err(e) => {
                 let _ = child.kill().await;
                 Err(anyhow::anyhow!("restore snapshot: {e}"))
@@ -221,7 +268,7 @@ impl Machine {
     }
 
     pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+        self.pid
     }
 
     pub async fn pause(&self) -> anyhow::Result<()> {
@@ -264,28 +311,27 @@ impl Machine {
     }
 
     /// Has the VMM exited?
-    pub fn try_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    pub fn has_exited(&self) -> bool {
+        self.exited.borrow().is_some()
     }
 
     /// Wait for the VMM to exit.
-    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.child.wait().await
+    pub async fn wait(&self) -> Option<std::process::ExitStatus> {
+        let mut rx = self.exited.clone();
+        rx.wait_for(|s| s.is_some()).await.ok().and_then(|s| *s)
     }
 
     /// Wait up to `timeout` for the VMM to exit, then kill it.
-    pub async fn stop(&mut self, timeout: Duration) {
-        if tokio::time::timeout(timeout, self.child.wait())
-            .await
-            .is_err()
-        {
-            let _ = self.child.kill().await;
+    pub async fn stop(&self, timeout: Duration) {
+        if tokio::time::timeout(timeout, self.wait()).await.is_err() {
+            kill_pid(self.pid);
+            self.wait().await;
         }
         let _ = std::fs::remove_file(self.spec.api_socket());
         let _ = std::fs::remove_file(self.spec.vsock_socket());
     }
 
-    pub async fn kill(&mut self) {
+    pub async fn kill(&self) {
         self.stop(Duration::ZERO).await
     }
 }
