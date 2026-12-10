@@ -566,6 +566,14 @@ In `<state-dir>/proxy` (mode 0700):
 - `admin.sock`: the admin API (0600). The daemon passes `/proxy/v1/*` to
   it and answers 503 `{"error":"proxy is not running"}` when it is absent.
 
+Besides the SlicerVM routes, the admin API answers `GET /proxy/v1/info`
+with the listener and the host group whose CA the proxy uses, for clients
+that configure guests (the agent launchers do):
+
+```json
+{"bind": "192.168.222.1", "http_port": 3128, "https_port": 3129, "hostgroup": "sbox", "mode": "strict"}
+```
+
 ## Differences from SlicerVM
 
 - `oauth-claude` documents what it does to headers: it removes `x-api-key`
