@@ -1,28 +1,24 @@
 # DicerVM
 
-An open-source microVM manager that is wire-compatible with the
-[SlicerVM](https://slicervm.com) REST API. The unmodified SlicerVM SDKs
-([Go](https://github.com/slicervm/sdk), [TypeScript](https://github.com/slicervm/sdk-ts))
-and the [Slicer MCP server](https://github.com/slicervm/mcp) work against it.
+DicerVM manages Firecracker microVMs on Linux. Its HTTP API follows the
+SlicerVM API, so the SlicerVM Go and TypeScript SDKs can be used as clients.
+VM root filesystems are OCI images, stored with containerd's devmapper
+snapshotter.
 
-DicerVM is written in Rust. It runs Firecracker microVMs from OCI images stored
-in containerd's devmapper snapshotter. Its design borrows from
-[flintlock](https://github.com/liquidmetal-dev/flintlock).
+This is early work. The API being implemented is described in
+docs/api-contract.md.
 
-> **Status:** early development. See [`docs/api-contract.md`](docs/api-contract.md)
-> for the API being implemented.
+Crates:
 
-## Layout
+- dicer-types: request and response types
+- dicer-agent: the agent that runs inside each VM (exec, file copy, shell, port forwarding)
+- dicer-image: image pulls and root disks through containerd
+- dicer-net: bridges, TAP devices, IP allocation and NAT
+- dicer-vmm: Firecracker process management
+- dicerd: the daemon and HTTP API
 
-| Crate | Purpose |
-|---|---|
-| `crates/dicer-types` | Wire types that match the SlicerVM SDKs field for field |
-| `crates/dicer-agent` | Guest agent (vsock HTTP server): exec, cp, fs, shell, forward |
-| `crates/dicer-vmm` | Hypervisor abstraction and Firecracker backend |
-| `crates/dicer-image` | containerd image pull and devmapper root disks |
-| `crates/dicer-net` | Bridge, TAP, IPAM and NAT |
-| `crates/dicerd` | The `dicer` daemon and REST API |
+Build with `cargo build --release`. Running VMs requires root, /dev/kvm,
+containerd with a devmapper thin pool (scripts/setup-devmapper.sh), and a
+firecracker binary.
 
-## License
-
-[MPL-2.0](LICENSE)
+Licensed under MPL-2.0.
