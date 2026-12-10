@@ -41,3 +41,21 @@ and tests/compat-ts can be pointed at the daemon the same way.
 For development without root or KVM, `dicer up --runtime local` runs each
 "VM" as an in-process agent on the host. Commands run as the daemon's user
 with no isolation.
+
+## Stopping VMs
+
+`graceful_shutdown` (default true) and `shutdown_timeout` (default `1m`) under
+`config:` control how VMs are stopped. `shutdown_timeout` is a Go duration
+such as `90s` or `2m`, or a plain number of seconds.
+
+When the daemon exits (Ctrl+C, SIGTERM or `POST /daemon/shutdown`) and when a
+VM is deleted, the guest is asked to shut down and gets up to
+`shutdown_timeout` to do so before its Firecracker process is killed. With
+`graceful_shutdown: false` both are immediate, which suits throwaway
+sandboxes. Daemon shutdown stops all VMs at the same time, so a systemd unit
+needs a stop timeout of a little more than one `shutdown_timeout`.
+
+`dicer vm shutdown` (`POST /vm/{h}/shutdown`) always asks the guest first,
+whatever `graceful_shutdown` says, and kills the VM when `shutdown_timeout`
+runs out. `--force` (or `force=true`) skips the guest request, as does
+`dicer vm delete --force`.

@@ -31,9 +31,6 @@ use std::{
 };
 use tokio::sync::{Mutex, RwLock};
 
-/// How long a graceful stop may take before the VMM is killed.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
-
 pub type ApiResult<T> = Result<T, ApiError>;
 
 /// A VM the daemon knows about (running or stopped).
@@ -212,7 +209,7 @@ impl Manager {
                     "{}: removing ephemeral VM left from the previous run",
                     rec.hostname
                 );
-                if let Err(e) = self.destroy(&vm, true).await {
+                if let Err(e) = self.destroy(&vm, false).await {
                     tracing::warn!("{}: cleanup failed: {e:#}", rec.hostname);
                 }
             } else if !rec.stopped
@@ -253,7 +250,13 @@ impl Manager {
             if let Some(inst) = vm.instance().await {
                 vm.stopping.store(true, Ordering::SeqCst);
                 if self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), inst.wait_exit()).await;
+                    let limit = self.cfg.shutdown_timeout();
+                    if tokio::time::timeout(limit, inst.wait_exit()).await.is_err() {
+                        tracing::warn!(
+                            "{}: did not stop within {limit:?}; killing",
+                            vm.hostname
+                        );
+                    }
                 }
                 inst.kill().await;
             }
@@ -420,7 +423,7 @@ impl Manager {
             .insert(rec.hostname.clone(), vm.clone());
         if let Err(e) = self.boot_with_disk(&vm, None, new.disk).await {
             tracing::error!("{}: launch failed: {e:#}", rec.hostname);
-            let _ = self.destroy(&vm, true).await;
+            let _ = self.destroy(&vm, false).await;
             return Err(ApiError::internal(format!(
                 "launch {}: {e:#}",
                 rec.hostname
@@ -563,7 +566,7 @@ impl Manager {
             self.mark_stopped(vm, &rec).await;
         } else {
             tracing::info!("{}: exited; removing ephemeral VM", vm.hostname);
-            let _ = self.destroy(vm, true).await;
+            let _ = self.destroy(vm, false).await;
         }
     }
 
@@ -593,17 +596,18 @@ impl Manager {
         let vm = self.vm(host).await?;
         // Run detached so a client disconnect can't abort a half-done teardown.
         let me = self.arc();
-        tokio::spawn(async move { me.destroy(&vm, force).await })
+        let graceful = !force && self.cfg.graceful_shutdown;
+        tokio::spawn(async move { me.destroy(&vm, graceful).await })
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))
     }
 
     /// Stop the VM and remove everything belonging to it.
-    async fn destroy(&self, vm: &Arc<Vm>, force: bool) -> anyhow::Result<bool> {
+    async fn destroy(&self, vm: &Arc<Vm>, graceful: bool) -> anyhow::Result<bool> {
         let _op = vm.op.lock().await;
         vm.stopping.store(true, Ordering::SeqCst);
-        self.stop_instance(vm, !force).await;
+        self.stop_instance(vm, graceful).await;
         let rec = self.record(&vm.hostname).ok();
         let net = rec.as_ref().and_then(|r| {
             self.cfg
@@ -637,7 +641,9 @@ impl Manager {
         Ok(disk_removed)
     }
 
-    /// Stop the VMM, gracefully if asked. Leaves the record alone.
+    /// Stop the VMM, gracefully if asked: the guest is asked to shut down and
+    /// gets `shutdown_timeout` before the VMM is killed. Leaves the record
+    /// alone.
     async fn stop_instance(&self, vm: &Arc<Vm>, graceful: bool) {
         let Some(inst) = vm.instance.write().await.take() else {
             return;
@@ -645,17 +651,12 @@ impl Manager {
         if vm.is_paused() {
             let _ = inst.resume().await;
         }
-        if graceful && self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
-            if tokio::time::timeout(STOP_TIMEOUT, inst.wait_exit())
-                .await
-                .is_ok()
-            {
+        if graceful && inst.request_stop().await.is_ok() {
+            let limit = self.cfg.shutdown_timeout();
+            if tokio::time::timeout(limit, inst.wait_exit()).await.is_ok() {
                 return;
             }
-            tracing::warn!(
-                "{}: did not stop within {STOP_TIMEOUT:?}; killing",
-                vm.hostname
-            );
+            tracing::warn!("{}: did not stop within {limit:?}; killing", vm.hostname);
         }
         inst.kill().await;
     }
@@ -675,7 +676,7 @@ impl Manager {
         let vm = self.vm(host).await?;
         let rec = self.record(host)?;
         if !rec.persistent {
-            self.destroy(&vm, force)
+            self.destroy(&vm, !force)
                 .await
                 .map_err(|e| ApiError::internal(format!("{e:#}")))?;
             return Ok(());
