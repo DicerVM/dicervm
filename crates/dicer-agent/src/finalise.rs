@@ -231,6 +231,11 @@ mod tests {
             userdata_log: d.path().join("ud.log"),
             set_kernel_hostname: false,
             user: None,
+            ca: crate::ca::CaPaths {
+                dir: d.path().join("ca"),
+                bundle: d.path().join("ca.crt"),
+                update_store: false,
+            },
         };
         std::fs::create_dir_all(&p.secrets_dir).unwrap();
         std::fs::write(p.secrets_dir.join("stale"), "x").unwrap();
