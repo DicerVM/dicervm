@@ -80,6 +80,11 @@ pub trait Runtime: Send + Sync {
         hostname: &str,
         net: Option<&NetworkSpec>,
     ) -> anyhow::Result<()>;
+    /// Remove what `init_group` set up on the host (NAT chain, bridge). VM
+    /// interfaces must be released first.
+    async fn teardown_group(&self, _net: &NetworkSpec) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Remove a VM's disk.
     async fn remove_disk(&self, hostname: &str) -> anyhow::Result<()>;
     /// Commit a stopped VM's disk under `commit_id`.

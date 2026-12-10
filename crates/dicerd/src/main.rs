@@ -171,6 +171,7 @@ fn main() -> anyhow::Result<()> {
         }
         tracing::info!("shutting down VMs");
         mgr.shutdown_all().await;
+        mgr.release_host_network().await;
         Ok(())
     })
 }

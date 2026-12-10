@@ -357,6 +357,10 @@ impl Runtime for FirecrackerRuntime {
         Ok(())
     }
 
+    async fn teardown_group(&self, net: &NetworkSpec) -> anyhow::Result<()> {
+        self.net.teardown_group(net).await
+    }
+
     async fn remove_disk(&self, hostname: &str) -> anyhow::Result<()> {
         // A VMM left over from a previous daemon would keep the device busy.
         dicer_vmm::kill_stale(&self.paths.vm_run_dir(hostname)).await;
