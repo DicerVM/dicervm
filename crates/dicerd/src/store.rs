@@ -97,6 +97,9 @@ pub struct CommitRecord {
     /// Memory-mode commits: snapshot files.
     #[serde(default)]
     pub memory: Option<SuspendRecord>,
+    /// Deleted by the user but still the base of a VM disk; removed once unused.
+    #[serde(default)]
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

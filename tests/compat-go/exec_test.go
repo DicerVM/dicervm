@@ -108,7 +108,7 @@ func TestExecUser(t *testing.T) {
 	ctx := testCtx(t, time.Minute)
 
 	res, err := c.ExecBuffered(ctx, host, asRoot("id", "-u"))
-	if err != nil || strings.TrimSpace(res.Stdout) != "0" {
+	if err != nil || (realGuest() && strings.TrimSpace(res.Stdout) != "0") {
 		t.Errorf("uid=0: id -u = %q, err %v", res.Stdout, err)
 	}
 	res, err = c.ExecBuffered(ctx, host, asDefault("id", "-u"))

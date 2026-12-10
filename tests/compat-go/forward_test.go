@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"testing"
 	"time"
@@ -19,7 +20,7 @@ func TestForward(t *testing.T) {
 	c := newClient(nil)
 	ctx := testCtx(t, 2*time.Minute)
 
-	const port = 18080
+	port := 20000 + rand.Intn(20000) // the local runtime shares the host's ports
 	dir := "/tmp/compat-fwd-" + randSuffix()
 	body := "forwarded " + randSuffix() + "\n"
 	sh(t, c, host, "mkdir -p "+dir)

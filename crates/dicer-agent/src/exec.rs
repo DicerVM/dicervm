@@ -212,17 +212,17 @@ async fn pump(
             Ok(0) | Err(_) => break,
             Ok(n) => {
                 let (data, enc) = encode_output(stdio, &buf[..n]);
-                // Clients read either `data` or the stream-named field.
+                // Output goes in the stream-named field, which both SDKs read.
+                // (`data` is used by background exec logs.)
                 let (stdout, stderr) = if kind == frame_type::STDOUT {
-                    (data.clone(), String::new())
+                    (data, String::new())
                 } else {
-                    (String::new(), data.clone())
+                    (String::new(), data)
                 };
                 let frame = ExecFrame {
                     timestamp: Some(Utc::now()),
                     kind: kind.into(),
                     encoding: enc.into(),
-                    data,
                     stdout,
                     stderr,
                     ..Default::default()

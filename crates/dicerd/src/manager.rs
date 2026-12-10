@@ -630,6 +630,7 @@ impl Manager {
         }
         self.store.update(|s| s.nodes.remove(&vm.hostname))?;
         self.vms.write().await.remove(&vm.hostname);
+        self.gc_commits().await;
         Ok(disk_removed)
     }
 
@@ -928,6 +929,7 @@ impl Manager {
             network: rec.network.clone(),
             image: rec.image.clone(),
             memory: None,
+            deleted: false,
         };
         self.store
             .update(|s| {
@@ -942,24 +944,48 @@ impl Manager {
         Ok(commit)
     }
 
+    /// Delete a commit. If a VM disk still builds on it, it is hidden and
+    /// removed later, once nothing uses it.
     pub async fn delete_commit(&self, id: &str) -> ApiResult<()> {
-        if !self.store.read(|s| s.commits.contains_key(id)) {
+        let found = self
+            .store
+            .update(|s| match s.commits.get_mut(id) {
+                Some(c) if !c.deleted => {
+                    c.deleted = true;
+                    true
+                }
+                _ => false,
+            })
+            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        if !found {
             return Err(ApiError::not_found(format!("commit {id} not found")));
         }
-        if self
-            .store
-            .read(|s| s.nodes.values().any(|n| n.commit_id == id))
-        {
-            return Err(ApiError::conflict(format!("commit {id} is in use by a VM")));
-        }
-        self.runtime
-            .remove_commit(id)
-            .await
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-        self.store
-            .update(|s| s.commits.remove(id))
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        self.gc_commits().await;
         Ok(())
+    }
+
+    /// Remove deleted commits that no VM (or other commit) depends on.
+    pub async fn gc_commits(&self) {
+        let candidates: Vec<String> = self.store.read(|s| {
+            s.commits
+                .values()
+                .filter(|c| c.deleted)
+                .filter(|c| {
+                    !s.nodes
+                        .values()
+                        .any(|n| n.commit_id == c.commit_id || n.parent_commit_id == c.commit_id)
+                })
+                .map(|c| c.commit_id.clone())
+                .collect()
+        });
+        for id in candidates {
+            match self.runtime.remove_commit(&id).await {
+                Ok(()) => {
+                    let _ = self.store.update(|s| s.commits.remove(&id));
+                }
+                Err(e) => tracing::debug!("commit {id}: not removed yet: {e:#}"),
+            }
+        }
     }
 }
 

@@ -65,6 +65,7 @@ pub async fn list(State(api): State<Api>, RawQuery(raw): RawQuery) -> Json<Vec<C
     let mut out: Vec<CommitInfo> = api.mgr.store.read(|s| {
         s.commits
             .values()
+            .filter(|c| !c.deleted)
             .filter(|c| tags.iter().all(|t| c.tags.contains(t)))
             .filter(|c| cache_key.is_empty() || c.cache_key == cache_key.trim())
             .filter(|c| source.is_empty() || c.source_hostname == source)
@@ -100,7 +101,7 @@ pub async fn fork(
     let c = api
         .mgr
         .store
-        .read(|s| s.commits.get(&id).cloned())
+        .read(|s| s.commits.get(&id).filter(|c| !c.deleted).cloned())
         .ok_or_else(|| ApiError::not_found(format!("commit {id} not found")))?;
 
     let tags = match (req.tag_mode.as_deref(), req.tags) {

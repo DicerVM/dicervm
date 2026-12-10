@@ -366,7 +366,7 @@ pub fn extract_tar(
     excl: &globset::GlobSet,
 ) -> anyhow::Result<()> {
     create_parents(dest, own)?;
-    let mut ar = tar::Archive::new(r);
+    let mut ar = tar::Archive::new(crate::tarfix::DirSizeFix::new(r));
     ar.set_preserve_permissions(true);
     ar.set_overwrite(true);
     for entry in ar.entries()? {

@@ -68,6 +68,10 @@ pub fn current_user() -> RunAs {
 
 /// Resolve `uid`/`gid` query parameters into a user.
 pub fn resolve(uid: Option<u32>, gid: Option<u32>) -> RunAs {
+    // An unprivileged agent (development, the local runtime) can only run as itself.
+    if !Uid::current().is_root() {
+        return current_user();
+    }
     let mut who = match uid {
         None => default_user(),
         Some(uid) => match User::from_uid(Uid::from_raw(uid)) {
@@ -81,18 +85,6 @@ pub fn resolve(uid: Option<u32>, gid: Option<u32>) -> RunAs {
             },
         },
     };
-    // When the agent is unprivileged (development), it can only be itself.
-    if !Uid::current().is_root() {
-        let me = current_user();
-        if uid.is_none() {
-            return me;
-        }
-        who = RunAs {
-            uid: me.uid,
-            gid: me.gid,
-            ..who
-        };
-    }
     if let Some(gid) = gid {
         who.gid = gid;
     }

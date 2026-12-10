@@ -186,7 +186,7 @@ func TestLifecycleCommitFork(t *testing.T) {
 	if got := sh(t, c, fork.Hostname, "cat /var/tmp/compat-commit"); got != marker+"\n" {
 		t.Errorf("fork sees %q, want %q", got, marker)
 	}
-	if hn := strings.TrimSpace(sh(t, c, fork.Hostname, "hostname")); hn != fork.Hostname {
+	if hn := strings.TrimSpace(sh(t, c, fork.Hostname, "hostname")); hn != fork.Hostname && realGuest() {
 		t.Errorf("fork guest hostname = %q, want %q (hostname fix-up)", hn, fork.Hostname)
 	}
 	d, err := c.DescribeVM(ctx, fork.Hostname)
@@ -200,6 +200,7 @@ func TestLifecycleCommitFork(t *testing.T) {
 
 func TestLifecycleSuspendRestore(t *testing.T) {
 	requireLifecycle(t)
+	requireRealGuest(t) // memory snapshots need a VMM
 	c := newClient(nil)
 	vm := createVM(t, c, slicer.SlicerCreateNodeRequest{Persistent: true})
 	ctx := testCtx(t, 5*time.Minute)

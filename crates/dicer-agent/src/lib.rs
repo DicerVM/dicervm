@@ -15,6 +15,7 @@ pub mod process;
 pub mod shell;
 pub mod state;
 pub mod stats;
+pub mod tarfix;
 pub mod upload;
 pub mod user;
 

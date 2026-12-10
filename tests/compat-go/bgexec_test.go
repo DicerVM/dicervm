@@ -174,7 +174,7 @@ func TestBackgroundExecExitCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecInfo: %v", err)
 	}
-	if info.Command != "/bin/sh" || len(info.Args) != 2 || info.UID != 0 {
+	if info.Command != "/bin/sh" || len(info.Args) != 2 || (realGuest() && info.UID != 0) {
 		t.Errorf("ExecInfo = %+v", *info)
 	}
 	if _, err := c.ExecDelete(ctx, host, bg.ExecID); err != nil {
