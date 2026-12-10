@@ -111,7 +111,10 @@ impl Excludes {
 }
 
 /// Regular files and directories under `root`, relative, in walk order.
-fn walk(root: &Path, patterns: &[String]) -> anyhow::Result<Vec<(String, std::fs::Metadata)>> {
+pub(super) fn walk(
+    root: &Path,
+    patterns: &[String],
+) -> anyhow::Result<Vec<(String, std::fs::Metadata)>> {
     let set = Excludes::new(patterns)?;
     let mut out = vec![];
     let mut stack = vec![(root.to_path_buf(), String::new())];
@@ -174,7 +177,12 @@ impl Write for ChannelWriter {
     }
 }
 
-fn tar_body(root: PathBuf, entries: Vec<(String, std::fs::Metadata)>) -> reqwest::Body {
+/// One tar entry: its name in the archive, the local path it is read from,
+/// and that path's `symlink_metadata`.
+pub(super) type TarEntry = (String, PathBuf, std::fs::Metadata);
+
+/// Stream regular files, directories and symlinks as a ustar archive.
+pub(super) fn tar_body(entries: Vec<TarEntry>) -> reqwest::Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
     tokio::task::spawn_blocking(move || {
         let w = ChannelWriter {
@@ -183,7 +191,7 @@ fn tar_body(root: PathBuf, entries: Vec<(String, std::fs::Metadata)>) -> reqwest
         };
         let res = (|| -> std::io::Result<()> {
             let mut b = tar::Builder::new(w);
-            for (rel, md) in &entries {
+            for (rel, src, md) in &entries {
                 let mut h = tar::Header::new_ustar();
                 let mode = md.permissions().mode() & 0o7777;
                 h.set_mode(mode);
@@ -198,10 +206,14 @@ fn tar_body(root: PathBuf, entries: Vec<(String, std::fs::Metadata)>) -> reqwest
                     h.set_entry_type(tar::EntryType::Directory);
                     h.set_size(0);
                     b.append_data(&mut h, format!("{rel}/"), std::io::empty())?;
+                } else if md.is_symlink() {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_size(0);
+                    b.append_link(&mut h, rel, std::fs::read_link(src)?)?;
                 } else {
                     h.set_entry_type(tar::EntryType::Regular);
                     h.set_size(md.len());
-                    let f = std::fs::File::open(root.join(rel))?;
+                    let f = std::fs::File::open(src)?;
                     b.append_data(&mut h, rel, f)?;
                 }
             }
@@ -213,6 +225,95 @@ fn tar_body(root: PathBuf, entries: Vec<(String, std::fs::Metadata)>) -> reqwest
         }
     });
     reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// Upload `entries` as one tar and merge them into the directory `dest` in
+/// the VM (created if missing), owned by the guest's default user.
+pub(super) async fn upload_entries(
+    c: &Client,
+    host: &str,
+    dest: &str,
+    entries: Vec<TarEntry>,
+) -> anyhow::Result<()> {
+    let name = base_name(dest);
+    let q: Vec<(&str, &str)> = vec![
+        ("path", dest),
+        ("mode", "cp-v1-tar"),
+        ("copy_semantics", SEMANTICS_V1),
+        ("source_name", &name),
+        ("source_type", "directory"),
+        ("copy_contents", "true"),
+    ];
+    let size: u64 = entries
+        .iter()
+        .filter(|(_, _, m)| m.is_file())
+        .map(|(_, _, m)| m.len())
+        .sum();
+    let rb = c
+        .request(Method::POST, &format!("/vm/{}/cp{}", seg(host), query(q)))
+        .header("content-type", "application/x-tar")
+        .header(HEADER_UNPACKED_SIZE, size.to_string())
+        .body(tar_body(entries));
+    c.send(rb).await.context("copy to VM")?;
+    Ok(())
+}
+
+/// Write `data` to the file `dest` in the VM, owned by the default user.
+pub(super) async fn write_file(
+    c: &Client,
+    host: &str,
+    dest: &str,
+    data: Vec<u8>,
+) -> anyhow::Result<()> {
+    let name = base_name(dest);
+    let q: Vec<(&str, &str)> = vec![
+        ("path", dest),
+        ("mode", "cp-v1-binary"),
+        ("copy_semantics", SEMANTICS_V1),
+        ("source_name", &name),
+        ("source_type", "file"),
+    ];
+    let rb = c
+        .request(Method::POST, &format!("/vm/{}/cp{}", seg(host), query(q)))
+        .header("content-type", "application/octet-stream")
+        .header("content-length", data.len().to_string())
+        .body(data);
+    c.send(rb)
+        .await
+        .with_context(|| format!("write {dest} in the VM"))?;
+    Ok(())
+}
+
+/// Download the file `src` in the VM to the local file `dest`.
+pub(super) async fn read_file(
+    c: &Client,
+    host: &str,
+    src: &str,
+    dest: &Path,
+) -> anyhow::Result<()> {
+    let q: Vec<(&str, &str)> = vec![
+        ("path", src),
+        ("mode", "cp-v1-binary"),
+        ("copy_semantics", SEMANTICS_V1),
+    ];
+    let res = c
+        .send(c.request(Method::GET, &format!("/vm/{}/cp{}", seg(host), query(q))))
+        .await
+        .with_context(|| format!("copy {src} from the VM"))?;
+    let mut f =
+        std::fs::File::create(dest).with_context(|| format!("create {}", dest.display()))?;
+    let mut stream = res.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        f.write_all(&chunk?)?;
+    }
+    Ok(())
+}
+
+fn base_name(p: &str) -> String {
+    Path::new(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "data".into())
 }
 
 async fn upload(c: &Client, a: &CpArgs, host: &str, local: &str, dest: &str) -> anyhow::Result<()> {
@@ -282,7 +383,15 @@ async fn upload(c: &Client, a: &CpArgs, host: &str, local: &str, dest: &str) -> 
             .sum();
         rb.header("content-type", "application/x-tar")
             .header(HEADER_UNPACKED_SIZE, size.to_string())
-            .body(tar_body(clean.clone(), entries))
+            .body(tar_body(
+                entries
+                    .into_iter()
+                    .map(|(rel, md)| {
+                        let src = clean.join(&rel);
+                        (rel, src, md)
+                    })
+                    .collect(),
+            ))
     } else {
         let f = tokio::fs::File::open(&clean).await?;
         rb.header("content-type", "application/octet-stream")

@@ -278,7 +278,7 @@ pub async fn version(c: &Client) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-fn name_of(n: &Node) -> String {
+pub(super) fn name_of(n: &Node) -> String {
     n.tags
         .iter()
         .find_map(|t| t.strip_prefix("name="))
@@ -286,7 +286,7 @@ fn name_of(n: &Node) -> String {
         .to_string()
 }
 
-fn status_str(s: Option<NodeStatus>) -> String {
+pub(super) fn status_str(s: Option<NodeStatus>) -> String {
     format!("{:?}", s.unwrap_or_default())
 }
 
@@ -561,7 +561,7 @@ pub async fn check_new_name(c: &Client, name: &str, tags: &[String]) -> anyhow::
     Ok(())
 }
 
-async fn default_group(c: &Client) -> anyhow::Result<String> {
+pub(super) async fn default_group(c: &Client) -> anyhow::Result<String> {
     let groups: Vec<HostGroup> = c.get("/hostgroup").await?;
     match groups.as_slice() {
         [g] => Ok(g.name.clone()),

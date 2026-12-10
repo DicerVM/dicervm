@@ -18,6 +18,7 @@ mod service;
 mod shell;
 pub mod up;
 mod vm;
+pub mod wt;
 
 use clap::{Args, Subcommand};
 use client::{Client, ConnArgs};
@@ -54,9 +55,9 @@ pub enum Command {
     /// Not implemented yet.
     #[command(visible_alias = "ws")]
     Workspace(Rest),
-    /// Not implemented yet.
-    #[command(visible_alias = "wt")]
-    Worktree(Rest),
+    /// Push a git worktree into a VM and pull its commits back.
+    #[command(subcommand, visible_alias = "wt")]
+    Worktree(wt::WtCmd),
     /// Egress proxy: run it, and manage its clients, secrets and rules.
     #[command(subcommand)]
     Proxy(proxy::ProxyCmd),
@@ -205,7 +206,6 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Vm(VmCmd::Route(a)) => return route::run(a),
         Command::Ca(a) => return ca::run(a),
         Command::Workspace(_) => return not_implemented("workspace"),
-        Command::Worktree(_) => return not_implemented("worktree"),
         Command::Claude(_) => return not_implemented("claude"),
         Command::Codex(_) => return not_implemented("codex"),
         Command::Opencode(_) => return not_implemented("opencode"),
@@ -244,6 +244,7 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Ready(a) => vm::ready(&c, &a).await,
         Command::Secret(a) => secret::run(&c, a).await,
         Command::Proxy(a) => proxy::run(&c, a).await,
+        Command::Worktree(a) => wt::run(&c, a).await,
         Command::Vm(v) => match v {
             VmCmd::List(a) => vm::list(&c, &a).await,
             VmCmd::Group(a) => vm::groups(&c, a.json).await,
