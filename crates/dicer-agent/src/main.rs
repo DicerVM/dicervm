@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use dicer_agent::{AppState, boot, ca, router, upload};
+use dicer_agent::{AppState, boot, ca, proxy, router, upload};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -39,6 +39,12 @@ enum Cmd {
     Ca {
         #[command(subcommand)]
         cmd: CaCmd,
+    },
+    /// Egress through the DicerVM proxy: the transparent helper, tunnels and
+    /// `connect` for ssh.
+    Proxy {
+        #[command(subcommand)]
+        cmd: proxy::ProxyCmd,
     },
 }
 
@@ -98,6 +104,7 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Ca { cmd } => ca_command(cmd),
+        Cmd::Proxy { cmd } => proxy::run(cmd),
         Cmd::Upload { cmd } => match cmd {
             UploadCmd::Check => {
                 upload::check();

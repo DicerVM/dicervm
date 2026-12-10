@@ -27,7 +27,7 @@ pub async fn describe(
     let spec = g
         .network_spec()
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    let to_strings = |v: &[dicer_net::Ipv4Net]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let to_strings = |v: &[dicer_net::NetRule]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
     let host_group = NetworkPolicy {
         allow: to_strings(&spec.allow),
         drop: to_strings(&spec.drop),

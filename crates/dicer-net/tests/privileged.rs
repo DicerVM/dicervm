@@ -174,7 +174,10 @@ async fn isolated_mode_end_to_end() {
         Ipv4Addr::new(169, 254, 100, 0),
         Ipv4Addr::new(169, 254, 103, 255),
     ));
-    s.allow = vec!["1.1.1.0/24".parse().unwrap()];
+    s.allow = vec![
+        "1.1.1.0/24".parse().unwrap(),
+        "192.168.222.1:3128".parse().unwrap(),
+    ];
 
     net.ensure_group(&s).await.unwrap();
     let mut ipam = Ipam::new(&s, []).unwrap();
@@ -216,14 +219,31 @@ async fn isolated_mode_end_to_end() {
     let outside = dicer_net::attach_like_firecracker(&tap).unwrap_err();
     assert_eq!(outside.raw_os_error(), Some(EINVAL), "{outside}");
 
-    // isolation + drop + dns(2) + allow + deny-rest
-    assert_eq!(rule_count(&format!("vm-{tap}")), 6);
+    // isolation + allow(port) + allow + drop + dns(2) + deny-rest
+    let chain = format!("vm-{tap}");
+    assert_eq!(rule_count(&chain), 7);
+    // The kernel accepted the port rule, and it comes before the
+    // less specific drop.
+    let out = Command::new("nft")
+        .args(["list", "chain", "ip", "dicer", &chain])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let port_rule = text
+        .find("th dport 3128 accept")
+        .unwrap_or_else(|| panic!("no port rule in:\n{text}"));
+    let drop_rule = text.find("10.0.0.0/8 drop").expect("drop rule");
+    assert!(port_rule < drop_rule, "{text}");
+    // The same policy guards the host's own addresses, without the
+    // isolation rule.
+    assert_eq!(rule_count(&format!("{chain}-in")), 6);
 
     net.delete_vm_iface(&iface).await.unwrap();
     net.delete_vm_iface(&iface).await.unwrap();
     assert!(link(&links(None), &tap).is_none());
     assert!(!iface.netns_path().unwrap().exists());
     assert!(!chains().contains(&format!("vm-{tap}")));
+    assert!(!chains().contains(&format!("vm-{tap}-in")));
 
     net.teardown_group(&s).await.unwrap();
     assert!(!chains().contains(&"nat-ti".to_string()));

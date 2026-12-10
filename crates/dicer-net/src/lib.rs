@@ -41,7 +41,7 @@ use std::net::Ipv4Addr;
 
 pub use ipnet::Ipv4Net;
 
-pub use config::NetworkConfig;
+pub use config::{NetRule, NetworkConfig};
 pub use host::{HostNetwork, StaleCleanup, VmIface, macvlan_name, netns_enter, netns_name};
 pub use ipam::{Ipam, IpamError, Lease, isolated_subnet};
 pub use naming::{
@@ -95,11 +95,14 @@ pub struct NetworkSpec {
     /// Static list of addresses to allocate from (bridge mode). Takes
     /// precedence over `range`.
     pub addresses: Vec<Ipv4Addr>,
-    /// Destinations VMs may reach. When non-empty, everything else is dropped.
-    pub allow: Vec<Ipv4Net>,
-    /// Destinations VMs may not reach. Everything else is allowed unless
-    /// `allow` is also set.
-    pub drop: Vec<Ipv4Net>,
+    /// Destinations (optionally with a port) VMs may reach. When non-empty,
+    /// everything else is dropped.
+    pub allow: Vec<NetRule>,
+    /// Destinations (optionally with a port) VMs may not reach. Everything
+    /// else is allowed unless `allow` is also set. Where an `allow` and a
+    /// `drop` entry overlap, the more specific one wins, see
+    /// [`firewall::vm_policy_rules`].
+    pub drop: Vec<NetRule>,
     pub dns_servers: Vec<Ipv4Addr>,
 }
 

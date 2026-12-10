@@ -5,7 +5,7 @@ use anyhow::{Context, bail};
 use clap::{ArgAction, Args, ValueEnum};
 use dicer_net::{
     IFNAMSIZ_MAX, Ipv4Net,
-    config::{MAX_TAP_PREFIX, parse_cidr, parse_range},
+    config::{MAX_TAP_PREFIX, parse_range, parse_rule},
 };
 use serde::Serialize;
 use std::{net::Ipv4Addr, path::PathBuf};
@@ -62,10 +62,12 @@ pub struct NewArgs {
     /// Static VM address to allocate from (repeatable).
     #[arg(long = "address")]
     pub addresses: Vec<String>,
-    /// Destinations VMs may reach, CIDR (repeatable); everything else is dropped.
+    /// Destinations VMs may reach, CIDR or IP with an optional :PORT
+    /// (repeatable); everything else is dropped.
     #[arg(long)]
     pub allow: Vec<String>,
-    /// Destinations VMs may not reach, CIDR (repeatable).
+    /// Destinations VMs may not reach, CIDR or IP with an optional :PORT
+    /// (repeatable).
     #[arg(long)]
     pub drop: Vec<String>,
     /// Prefix of the TAP device names (default: the host group name).
@@ -342,8 +344,8 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
     for c in a.allow.iter().chain(&a.drop) {
-        parse_cidr(c).map_err(|_| {
-            anyhow::anyhow!("{c:?} is not a CIDR or IPv4 address (ports are not supported)")
+        parse_rule(c).map_err(|_| {
+            anyhow::anyhow!("{c:?} is not a CIDR or IPv4 address, optionally with :PORT")
         })?;
     }
     let check_range = |r: &str, flag: &str| -> anyhow::Result<String> {
@@ -635,6 +637,8 @@ mod tests {
                 "169.254.100.0/22",
                 "--drop",
                 "192.168.1.0/24",
+                "--allow=192.168.222.1:3128",
+                "--allow=192.168.222.1:3129",
                 "--socket",
                 "/run/dicer/sandbox.sock",
                 "--find-ssh-keys=false",
@@ -645,6 +649,13 @@ mod tests {
         let cfg = load(&yaml);
         let spec = cfg.host_groups[0].network_spec().unwrap();
         assert_eq!(spec.mode, Mode::Isolated);
+        assert_eq!(
+            spec.allow,
+            vec![
+                "192.168.222.1:3128".parse().unwrap(),
+                "192.168.222.1:3129".parse().unwrap()
+            ]
+        );
         assert_eq!(spec.subnet().unwrap(), "169.254.100.0/22".parse().unwrap());
         assert_eq!(cfg.api.socket, "/run/dicer/sandbox.sock");
         assert!(!cfg.api.auth.enabled);
@@ -729,7 +740,8 @@ mod tests {
             &["bad_name"],
             &["g", "--net", "isolated", "--cidr", "10.0.0.0/24"],
             &["g", "--isolated-range", "169.254.100.0/22"],
-            &["g", "--allow", "192.168.222.1:3128"],
+            &["g", "--allow", "192.168.222.1:0"],
+            &["g", "--drop", "example.com:80"],
             &["g", "--range", "10.0.0.9-10.0.0.1"],
             &["g", "--address", "nope"],
             &["g", "--tap-prefix", "fifteen-chars-x"],

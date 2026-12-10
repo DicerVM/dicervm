@@ -190,8 +190,9 @@ uses before it is printed. Flags:
 - Macvtap mode: `mode: macvtap` is written, with `--parent IFACE`, `--cidr`
   (the LAN gateway, e.g. 192.168.1.1/24), `--range` and `--address` when
   given.
-- `--allow CIDR` and `--drop CIDR` (repeatable): egress rules. Ports are not
-  supported.
+- `--allow RULE` and `--drop RULE` (repeatable): egress rules, each a CIDR or
+  address with an optional `:PORT` (see "Allow and drop rules" in
+  running.md).
 - `--tap-prefix P`: TAP device prefix (at most 14 characters).
 - `--image REF`: root filesystem image. The default is
   ghcr.io/dicervm/dicer-systemd:6.1-x86_64-latest, or the -aarch64- tag on
