@@ -103,6 +103,11 @@ matching request is sent to the destination over TLS verified against the
 host's system CAs, with the response streamed back. Connections stay open
 for further requests.
 
+WebSocket handshakes (`GET` with `Upgrade: websocket`) are checked and get
+the secret injected like any other request. When the destination answers
+`101 Switching Protocols`, the proxy connects the two sides and passes the
+WebSocket frames through without inspecting them.
+
 Plain `http://` requests in absolute form (what clients send to an HTTP
 proxy) go through the same checks.
 
@@ -586,8 +591,8 @@ that configure guests (the agent launchers do):
 - The OAuth client details of Claude Code, Codex and the Grok CLI are
   taken from public sources and may change upstream; the overrides above
   are the way around that.
-- Inner requests are HTTP/1.1 only; WebSocket upgrades through an
-  intercepted connection are not supported (use passthrough).
+- Inner requests are HTTP/1.1 only. WebSocket frames are passed through
+  without inspection once the handshake is allowed.
 - A secret is only injected for requests to its own host.
 - Files live under the daemon's state directory, not the working
   directory.

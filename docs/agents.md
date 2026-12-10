@@ -194,9 +194,9 @@ not used. The files are:
 Anything in the VM can read copied credentials, and a VM forked from a
 commit of it inherits them.
 
-Inner HTTPS requests through the proxy are HTTP/1.1 and WebSocket
-upgrades are not passed on, so Codex falls back from WebSockets to HTTPS
-after a few attempts.
+Inner HTTPS requests through the proxy are HTTP/1.1. WebSocket
+connections, which Codex uses for its model API, are passed through with the
+secret injected into the handshake.
 
 ## Flags
 

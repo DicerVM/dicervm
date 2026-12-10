@@ -420,6 +420,7 @@ async fn mitm(
     });
     if let Err(e) = http1::Builder::new()
         .serve_connection(TokioIo::new(tls), svc)
+        .with_upgrades()
         .await
     {
         debug!("MITM connection ended: {e}");
@@ -459,10 +460,14 @@ async fn forward(
     scheme: &str,
     host: &str,
     port: u16,
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
 ) -> Response<Body> {
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
+    // A WebSocket handshake: checked and injected like any request, then the
+    // two upgraded connections are spliced (the frames are not inspected).
+    let websocket = is_websocket_upgrade(&req);
+    let client_upgrade = websocket.then(|| hyper::upgrade::on(&mut req));
     let line = Line {
         client,
         method: &method,
@@ -497,6 +502,14 @@ async fn forward(
         Err(_) => return full(StatusCode::BAD_REQUEST, "bad request target"),
     };
     strip_hop_by_hop(&mut parts.headers);
+    if websocket {
+        parts
+            .headers
+            .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+        parts
+            .headers
+            .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
     parts.headers.remove(header::HOST);
     parts.version = Version::HTTP_11;
     let secret_name = m.secret.as_ref().map(|(n, _)| n.clone());
@@ -525,12 +538,17 @@ async fn forward(
         .map(|s| format!(" secret={s}"))
         .unwrap_or_default();
     match sh.upstream.request(up).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
             info!(
                 "allow {}{secret_field} status={}",
                 line.fields(),
                 resp.status().as_u16()
             );
+            if let Some(client_upgrade) = client_upgrade
+                && resp.status() == StatusCode::SWITCHING_PROTOCOLS
+            {
+                return switch_protocols(&line, client_upgrade, &mut resp);
+            }
             let (mut parts, body) = resp.into_parts();
             strip_hop_by_hop(&mut parts.headers);
             Response::from_parts(parts, body.boxed_unsync())
@@ -553,6 +571,56 @@ async fn forward(
             full(StatusCode::BAD_GATEWAY, &format!("upstream error: {msg}"))
         }
     }
+}
+
+/// `GET` with `Connection: upgrade` and `Upgrade: websocket`.
+fn is_websocket_upgrade<B>(req: &Request<B>) -> bool {
+    let has = |name: HeaderName, token: &str| {
+        req.headers()
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case(token))
+    };
+    req.method() == hyper::Method::GET
+        && has(header::CONNECTION, "upgrade")
+        && has(header::UPGRADE, "websocket")
+}
+
+/// Answers the client's WebSocket handshake with the upstream's 101 and
+/// splices the two upgraded connections once both sides have switched.
+fn switch_protocols(
+    line: &Line<'_>,
+    client_upgrade: hyper::upgrade::OnUpgrade,
+    resp: &mut Response<Incoming>,
+) -> Response<Body> {
+    let upstream_upgrade = hyper::upgrade::on(&mut *resp);
+    let fields = line.fields();
+    tokio::spawn(async move {
+        let (down, up) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
+            Ok(pair) => pair,
+            Err(e) => {
+                debug!("websocket upgrade failed: {e}");
+                return;
+            }
+        };
+        let (mut down, mut up) = (TokioIo::new(down), TokioIo::new(up));
+        match tokio::io::copy_bidirectional(&mut down, &mut up).await {
+            Ok((sent, received)) => {
+                debug!("websocket closed {fields} sent={sent} received={received}")
+            }
+            Err(e) => debug!("websocket ended {fields}: {e}"),
+        }
+    });
+    let mut out = Response::new(Body::default());
+    *out.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    for (name, value) in resp.headers() {
+        if name != header::PROXY_AUTHENTICATE {
+            out.headers_mut().append(name.clone(), value.clone());
+        }
+    }
+    out
 }
 
 /// Adds a secret's headers to an outgoing request.

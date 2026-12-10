@@ -103,10 +103,38 @@ struct Upstream {
 }
 
 async fn echo(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     hits: Arc<AtomicUsize>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     hits.fetch_add(1, Ordering::SeqCst);
+    // WebSocket handshake: answer 101 (reporting the Authorization received)
+    // and echo raw bytes on the upgraded connection.
+    if req
+        .headers()
+        .get("upgrade")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+    {
+        let saw = req
+            .headers()
+            .get("authorization")
+            .cloned()
+            .unwrap_or(hyper::header::HeaderValue::from_static("none"));
+        let on = hyper::upgrade::on(&mut req);
+        tokio::spawn(async move {
+            if let Ok(up) = on.await {
+                let (mut r, mut w) = tokio::io::split(TokioIo::new(up));
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            }
+        });
+        let mut r = Response::new(Full::new(Bytes::new()));
+        *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+        r.headers_mut()
+            .insert("connection", "upgrade".parse().unwrap());
+        r.headers_mut()
+            .insert("upgrade", "websocket".parse().unwrap());
+        r.headers_mut().insert("x-saw-auth", saw);
+        return Ok(r);
+    }
     let mut headers = serde_json::Map::new();
     for (k, v) in req.headers() {
         headers.insert(
@@ -170,6 +198,7 @@ async fn start_upstream() -> Upstream {
                 };
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(TokioIo::new(tls), service_fn(move |r| echo(r, h.clone())))
+                    .with_upgrades()
                     .await;
             });
         }
@@ -1277,4 +1306,66 @@ async fn adopted_secrets_refresh_and_inject() {
     assert_eq!(v["headers"]["authorization"], "Bearer claude-at-1");
     assert_eq!(v["headers"]["anthropic-beta"], "oauth-2025-04-20");
     assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn websocket_upgrade_through_interception() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let e = env().await;
+    let port = e.up.https.port();
+    let token = create_client(&e, "ws-1").await;
+    create_secret(
+        &e,
+        json!({"name": "ws-key", "host": "localhost", "value": "sk-ws"}),
+    )
+    .await;
+    allow(&e, json!({"client": "ws-1", "host": "localhost", "ports": [port], "secret": "ws-key", "methods": ["GET"], "paths": ["/ws"]})).await;
+
+    let handshake = |path: &'static str| {
+        let (e, token) = (&e, token.clone());
+        async move {
+            let (code, tunnel) = connect(
+                e.p().https_addr,
+                Some(&e.group_root),
+                &format!("localhost:{port}"),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(code, 200);
+            let tls = tokio_rustls::TlsConnector::from(client_tls(&e.group_root))
+                .connect(ServerName::try_from("localhost").unwrap(), tunnel.unwrap())
+                .await
+                .unwrap();
+            let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+                .await
+                .unwrap();
+            tokio::spawn(conn.with_upgrades());
+            let req = Request::builder()
+                .uri(path)
+                .header("host", "localhost")
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .header("authorization", "Bearer placeholder")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            tx.ready().await.unwrap();
+            tx.send_request(req).await.unwrap()
+        }
+    };
+
+    let mut resp = handshake("/ws").await;
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(resp.headers()["x-saw-auth"], "Bearer sk-ws");
+    assert_eq!(resp.headers()["upgrade"], "websocket");
+    let up = hyper::upgrade::on(&mut resp).await.unwrap();
+    let mut io = TokioIo::new(up);
+    io.write_all(b"ping through the proxy").await.unwrap();
+    let mut buf = vec![0u8; 22];
+    io.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ping through the proxy");
+
+    // The handshake is checked against the rules like any request.
+    assert_eq!(handshake("/other").await.status(), StatusCode::FORBIDDEN);
 }
