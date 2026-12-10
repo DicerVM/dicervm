@@ -156,6 +156,41 @@ fn kill_pid(pid: Option<u32>) {
     }
 }
 
+/// Spawns `cmd` in a new session and, when `netns` is set, inside that
+/// network namespace.
+///
+/// The namespace matters for isolated networking: there the VM's TAP exists
+/// only inside the namespace, while the host namespace has a veth with the
+/// same name. A Firecracker started in the host namespace opens that name
+/// with `TUNSETIFF`, which fails with EINVAL on a non-TUN device ("Invalid
+/// TUN/TAP Backend provided by ...").
+pub fn spawn_detached(mut cmd: Command, netns: Option<&Path>) -> anyhow::Result<Child> {
+    use std::os::fd::AsRawFd;
+    // Opened before forking: only async-signal-safe calls (no allocation)
+    // may run between fork and exec. The descriptor is close-on-exec.
+    let ns = netns
+        .map(|p| std::fs::File::open(p).with_context(|| format!("open {}", p.display())))
+        .transpose()?;
+    let ns_fd = ns.as_ref().map(|f| f.as_raw_fd());
+    // SAFETY: setsid and setns are plain syscalls, async-signal-safe. `ns_fd`
+    // stays open until `spawn` returns because `ns` outlives it. A new session
+    // keeps terminal signals aimed at the daemon away from the VMM.
+    unsafe {
+        cmd.pre_exec(move || {
+            nix::unistd::setsid().map_err(std::io::Error::from)?;
+            if let Some(fd) = ns_fd {
+                let fd = std::os::fd::BorrowedFd::borrow_raw(fd);
+                nix::sched::setns(fd, nix::sched::CloneFlags::CLONE_NEWNET)
+                    .map_err(std::io::Error::from)?;
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    drop(ns);
+    Ok(child)
+}
+
 async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result<Child> {
     std::fs::create_dir_all(&spec.run_dir)
         .with_context(|| format!("create {}", spec.run_dir.display()))?;
@@ -179,17 +214,7 @@ async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result
         .stdout(log.try_clone()?)
         .stderr(log)
         .kill_on_drop(false);
-    // SAFETY: setsid is async-signal-safe. A new session keeps terminal signals
-    // aimed at the daemon away from the VMM.
-    unsafe {
-        cmd.pre_exec(|| {
-            nix::unistd::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::from)
-        });
-    }
-    let mut child = cmd
-        .spawn()
+    let mut child = spawn_detached(cmd, spec.netns.as_deref())
         .with_context(|| format!("spawn {}", cfg.binary.display()))?;
     if let Some(pid) = child.id() {
         let _ = std::fs::write(spec.pid_file(), pid.to_string());
@@ -388,6 +413,41 @@ mod tests {
             format_mac(&[0x02, 0xfc, 0, 1, 0xab, 0xff]),
             "02:fc:00:01:ab:ff"
         );
+    }
+
+    /// `net:[<inode>]` of the network namespace `cmd` runs in.
+    async fn child_netns(netns: Option<&Path>) -> String {
+        let mut cmd = Command::new("readlink");
+        cmd.arg("/proc/self/ns/net").stdout(Stdio::piped());
+        let out = spawn_detached(cmd, netns)
+            .unwrap()
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// Isolated-mode VMs only work when the VMM really runs inside the VM's
+    /// namespace (where its TAP is).
+    ///
+    /// `unshare -rn cargo test -p dicer-vmm -- --ignored`, or as root.
+    #[tokio::test]
+    #[ignore = "needs CAP_SYS_ADMIN, e.g. under `unshare -rn`"]
+    async fn spawns_inside_the_given_netns() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        // A throwaway namespace, kept alive by the descriptor alone.
+        let ns = std::thread::spawn(|| {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            std::fs::File::open("/proc/thread-self/ns/net").unwrap()
+        })
+        .join()
+        .unwrap();
+        let want = format!("net:[{}]", ns.metadata().unwrap().ino());
+        let path = PathBuf::from(format!("/proc/self/fd/{}", ns.as_raw_fd()));
+        assert_eq!(child_netns(Some(&path)).await, want);
+        assert_ne!(child_netns(None).await, want);
     }
 
     #[test]

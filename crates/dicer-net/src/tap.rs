@@ -6,7 +6,7 @@
 //! owned by root. Deleting goes through netlink (`RTM_DELLINK` works for
 //! persistent TUN devices).
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 
@@ -42,9 +42,8 @@ nix::ioctl_write_int_bad!(
     nix::request_code_write!(b'T', 204, std::mem::size_of::<libc::c_int>())
 );
 
-/// Creates (or re-opens) the persistent, single-queue TAP device `name`,
-/// owned by uid 0, in the calling thread's network namespace. Idempotent.
-pub fn create_persistent_tap(name: &str) -> io::Result<()> {
+/// `open("/dev/net/tun")` + `TUNSETIFF` with Firecracker's flags.
+fn tunsetiff_like_firecracker(name: &str) -> io::Result<File> {
     if name.is_empty() || name.len() > IFNAMSIZ_MAX || name.contains(['/', ' ', ':']) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -63,15 +62,31 @@ pub fn create_persistent_tap(name: &str) -> io::Result<()> {
     for (dst, src) in req.name.iter_mut().zip(name.bytes()) {
         *dst = src as libc::c_char;
     }
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is an open /dev/net/tun descriptor and `req` is a valid,
+    // SAFETY: `file` is an open /dev/net/tun descriptor and `req` is a valid,
     // NUL-terminated `struct ifreq` that outlives the call.
+    unsafe { tunsetiff(file.as_raw_fd(), &req) }.map_err(io::Error::from)?;
+    Ok(file)
+}
+
+/// Creates (or re-opens) the persistent, single-queue TAP device `name`,
+/// owned by uid 0, in the calling thread's network namespace. Idempotent.
+pub fn create_persistent_tap(name: &str) -> io::Result<()> {
+    let file = tunsetiff_like_firecracker(name)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a /dev/net/tun descriptor attached to the TAP.
     unsafe {
-        tunsetiff(fd, &req).map_err(io::Error::from)?;
         tunsetowner(fd, 0).map_err(io::Error::from)?;
         tunsetpersist(fd, 1).map_err(io::Error::from)?;
     }
     Ok(())
+}
+
+/// Attaches to the TAP `name` in the calling thread's network namespace the
+/// way Firecracker does, to check that a VMM started there would accept it.
+/// Fails with EINVAL when `name` is not a TAP with matching flags, e.g. the
+/// host-side veth of an isolated VM. Detaches when the file is dropped.
+pub fn attach_like_firecracker(name: &str) -> io::Result<File> {
+    tunsetiff_like_firecracker(name)
 }
 
 #[cfg(test)]

@@ -82,6 +82,9 @@ fn rule_count(chain: &str) -> usize {
         .count()
 }
 
+/// Linux `EINVAL`, what Firecracker reports as "Invalid TUN/TAP Backend".
+const EINVAL: i32 = 22;
+
 fn require_fresh_netns() {
     let l = links(None);
     let names: Vec<_> = l.iter().map(|l| l["ifname"].as_str().unwrap()).collect();
@@ -197,6 +200,20 @@ async fn isolated_mode_end_to_end() {
     assert_eq!(t["master"], "br0");
     assert_eq!(link(&l, "veth0").expect("veth0")["master"], "br0");
     assert_eq!(l.len(), 4, "lo, br0, tap, veth0: {l:#?}");
+
+    // Firecracker must be able to attach to the TAP from inside the
+    // namespace, and must not from the host, where the name is the veth.
+    let path = iface.netns_path().unwrap();
+    let t2 = tap.clone();
+    let inside = std::thread::spawn(move || {
+        dicer_net::netns_enter(&path).unwrap();
+        dicer_net::attach_like_firecracker(&t2).map(drop)
+    })
+    .join()
+    .unwrap();
+    inside.expect("attaching to the TAP inside the namespace");
+    let outside = dicer_net::attach_like_firecracker(&tap).unwrap_err();
+    assert_eq!(outside.raw_os_error(), Some(EINVAL), "{outside}");
 
     // isolation + drop + dns(2) + allow + deny-rest
     assert_eq!(rule_count(&format!("vm-{tap}")), 6);
