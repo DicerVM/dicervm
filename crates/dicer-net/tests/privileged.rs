@@ -95,10 +95,11 @@ fn spec(group: &str, mode: Mode) -> NetworkSpec {
     NetworkSpec {
         group: group.into(),
         mode,
+        parent: String::new(),
         bridge: format!("br{group}"),
         tap_prefix: group.into(),
         gateway: match mode {
-            Mode::Bridge => Some("192.168.137.1/24".parse().unwrap()),
+            Mode::Bridge | Mode::Macvtap => Some("192.168.137.1/24".parse().unwrap()),
             Mode::Isolated => None,
         },
         range: None,
@@ -209,4 +210,72 @@ async fn isolated_mode_end_to_end() {
 
     net.teardown_group(&s).await.unwrap();
     assert!(!chains().contains(&"nat-ti".to_string()));
+}
+
+#[tokio::test]
+#[ignore = "needs CAP_NET_ADMIN in a fresh network namespace"]
+async fn macvtap_mode_end_to_end() {
+    require_fresh_netns();
+    // A dummy device stands in for the LAN interface.
+    let ok = Command::new("ip")
+        .args(["link", "add", "lan0", "type", "dummy"])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    Command::new("ip")
+        .args(["link", "set", "lan0", "up"])
+        .status()
+        .unwrap();
+    let net = HostNetwork::new().await.unwrap();
+    let mut s = spec("tm", Mode::Macvtap);
+    // No default route here, so the parent must be named.
+    assert!(net.ensure_group(&s).await.is_err());
+    s.parent = "lan0".into();
+    net.ensure_group(&s).await.unwrap();
+    assert!(chains().is_empty(), "no NAT in macvtap mode");
+
+    let mut ipam = Ipam::new(&s, []).unwrap();
+    let lease = ipam.allocate(None).unwrap();
+    let tap = dicer_net::tap_name(&s.tap_prefix, 0);
+    let iface = net.create_vm_iface(&s, &tap, "tm-1", &lease).await.unwrap();
+    let again = net.create_vm_iface(&s, &tap, "tm-1", &lease).await.unwrap();
+    assert_eq!(iface, again);
+    assert_eq!(iface.netns, None);
+
+    let l = links(None);
+    let t = link(&l, &tap).expect("tap");
+    assert_eq!(t["linkinfo"]["info_kind"], "tun");
+    assert!(t.get("master").is_none());
+    let mv_name = dicer_net::macvlan_name(&tap);
+    let mv = link(&l, &mv_name).expect("macvlan");
+    assert_eq!(mv["linkinfo"]["info_kind"], "macvlan");
+    assert_eq!(mv["linkinfo"]["info_data"]["mode"], "bridge");
+    assert_eq!(mv["link"], "lan0");
+    assert_eq!(mv["address"], iface.mac_string());
+
+    // One redirect filter on each side, even after re-creating.
+    for (dev, to) in [(&tap, &mv_name), (&mv_name, &tap)] {
+        let f = run_json("tc", &["-j", "filter", "show", "dev", dev, "ingress"]);
+        let text = f.to_string();
+        assert!(text.contains("mirred"), "{dev}: {text}");
+        assert!(text.contains(to.as_str()), "{dev}: {text}");
+        let with_actions = f
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["options"]["actions"].is_array())
+            .count();
+        assert_eq!(with_actions, 1, "{dev}: {text}");
+        assert!(
+            f.as_array().unwrap().iter().all(|e| e["protocol"] == "all"),
+            "{dev}: {text}"
+        );
+    }
+
+    net.delete_vm_iface(&iface).await.unwrap();
+    net.delete_vm_iface(&iface).await.unwrap();
+    let l = links(None);
+    assert!(link(&l, &tap).is_none());
+    assert!(link(&l, &mv_name).is_none());
+    net.teardown_group(&s).await.unwrap();
 }

@@ -525,7 +525,9 @@ impl Manager {
             let spec = self.network_for(&g, rec.network.as_ref())?;
             let ip: Ipv4Net = rec.ip.parse().context("stored IP")?;
             let gateway = match spec.mode {
-                dicer_net::Mode::Bridge => spec.gateway.map(|g| g.addr()).context("gateway")?,
+                dicer_net::Mode::Bridge | dicer_net::Mode::Macvtap => {
+                    spec.gateway.map(|g| g.addr()).context("gateway")?
+                }
                 // /30: network, gateway, VM, broadcast.
                 dicer_net::Mode::Isolated => Ipv4Addr::from(u32::from(ip.network()) + 1),
             };
@@ -1043,7 +1045,7 @@ impl BootProvider for Boot {
         let net = m.network_for(g, rec.network.as_ref()).ok();
         let gateway = match (&net, rec.ip.parse::<Ipv4Net>()) {
             (Some(n), Ok(ip)) => match n.mode {
-                dicer_net::Mode::Bridge => {
+                dicer_net::Mode::Bridge | dicer_net::Mode::Macvtap => {
                     n.gateway.map(|g| g.addr().to_string()).unwrap_or_default()
                 }
                 dicer_net::Mode::Isolated => {
