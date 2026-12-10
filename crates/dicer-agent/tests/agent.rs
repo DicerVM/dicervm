@@ -28,10 +28,16 @@ fn text_of(frames: &[ExecFrame], kind: &str) -> String {
         .iter()
         .filter(|f| f.kind == kind)
         .map(|f| {
+            // Foreground exec uses stdout/stderr; background logs use data.
+            let raw = [&f.data, &f.stdout, &f.stderr]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_default();
             if f.encoding == "base64" {
-                String::from_utf8(B64.decode(&f.data).unwrap()).unwrap()
+                String::from_utf8(B64.decode(&raw).unwrap()).unwrap()
             } else {
-                f.data.clone()
+                raw
             }
         })
         .collect()

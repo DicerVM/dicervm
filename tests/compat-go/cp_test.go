@@ -41,7 +41,9 @@ func readLocal(t *testing.T, path string) string {
 // guestCat returns a guest file's contents (as root) or fails the test.
 func guestCat(t *testing.T, c *slicer.SlicerClient, host, path string) string {
 	t.Helper()
-	data, _, err := c.ReadFile(testCtx(t, time.Minute), host, path)
+	// A separate client: ReadFile uses the legacy wire mode on purpose, and the
+	// caller's client may be recording requests for requireCpV1.
+	data, _, err := newClient(nil).ReadFile(testCtx(t, time.Minute), host, path)
 	if err != nil {
 		t.Fatalf("guest file %s: %v", path, err)
 	}
