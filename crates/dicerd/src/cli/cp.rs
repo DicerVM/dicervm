@@ -215,7 +215,13 @@ fn tar_body(root: PathBuf, entries: Vec<(String, std::fs::Metadata)>) -> reqwest
     reqwest::Body::wrap_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
 }
 
-async fn upload(c: &Client, a: &CpArgs, host: &str, local: &str, dest: &str) -> anyhow::Result<()> {
+pub(super) async fn upload(
+    c: &Client,
+    a: &CpArgs,
+    host: &str,
+    local: &str,
+    dest: &str,
+) -> anyhow::Result<()> {
     let abs = std::path::absolute(local).with_context(|| format!("resolve {local}"))?;
     let md = std::fs::metadata(&abs).with_context(|| format!("source {local}"))?;
     let mode = match a.mode.as_deref() {

@@ -193,8 +193,27 @@ fn required(field: &str, v: &str) -> Result<(), ApiError> {
 
 type St = State<Arc<Store>>;
 
-pub fn router(store: Arc<Store>) -> Router {
+/// `GET /proxy/v1/info` (DicerVM extension): where the proxy listens and
+/// which host group's CA it uses, so clients can configure guests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyInfo {
+    /// The listen address (may be unspecified, 0.0.0.0).
+    pub bind: String,
+    pub http_port: u16,
+    pub https_port: u16,
+    pub hostgroup: String,
+    pub mode: String,
+}
+
+pub fn router(store: Arc<Store>, info: ProxyInfo) -> Router {
     Router::new()
+        .route(
+            "/proxy/v1/info",
+            get(move || {
+                let info = info.clone();
+                async move { Json(info) }
+            }),
+        )
         .route("/proxy/v1/clients", get(list_clients).post(create_client))
         .route(
             "/proxy/v1/clients/{name}",

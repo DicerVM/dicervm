@@ -561,7 +561,7 @@ pub async fn check_new_name(c: &Client, name: &str, tags: &[String]) -> anyhow::
     Ok(())
 }
 
-async fn default_group(c: &Client) -> anyhow::Result<String> {
+pub(super) async fn default_group(c: &Client) -> anyhow::Result<String> {
     let groups: Vec<HostGroup> = c.get("/hostgroup").await?;
     match groups.as_slice() {
         [g] => Ok(g.name.clone()),

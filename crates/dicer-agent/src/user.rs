@@ -69,8 +69,14 @@ pub fn current_user() -> RunAs {
 /// Resolve `uid`/`gid` query parameters into a user.
 pub fn resolve(uid: Option<u32>, gid: Option<u32>) -> RunAs {
     // An unprivileged agent (development, the local runtime) can only run as itself.
+    // Its home is $HOME when set, so a development agent can be given a
+    // home of its own.
     if !Uid::current().is_root() {
-        return current_user();
+        let mut who = current_user();
+        if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            who.home = h.into();
+        }
+        return who;
     }
     let mut who = match uid {
         None => default_user(),

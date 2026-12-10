@@ -236,6 +236,7 @@ fn config(dir: &Path, ca: &(String, String), up: &Upstream, mode: Mode, deny: &[
         sans: vec!["localhost".into()],
         deny_cidrs: deny.iter().map(|d| d.parse().unwrap()).collect(),
         mode,
+        hostgroup: "sbox".into(),
         upstream_roots: Some(vec![up.root.clone()]),
     }
 }
@@ -721,6 +722,15 @@ async fn admin_api_status_codes() {
         let sock = sock.clone();
         async move { admin(&sock, m, p, b).await }
     };
+
+    // DicerVM extension: listener details for configuring guests.
+    let (s, v) = a("GET", "/proxy/v1/info", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["bind"], "127.0.0.1");
+    assert_eq!(v["hostgroup"], "sbox");
+    assert_eq!(v["mode"], "strict");
+    assert_eq!(v["https_port"], e.p().https_addr.port());
+    assert_eq!(v["http_port"], e.p().http_addr.port());
 
     let (s, v) = a(
         "POST",

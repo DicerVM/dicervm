@@ -570,6 +570,7 @@ pub async fn up(a: UpArgs) -> anyhow::Result<i32> {
         sans: a.san,
         deny_cidrs: a.deny_cidr,
         mode: a.mode,
+        hostgroup: a.hostgroup.clone(),
         upstream_roots: None,
     })
     .await?;

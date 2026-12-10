@@ -80,6 +80,9 @@ pub struct Config {
     pub sans: Vec<String>,
     pub deny_cidrs: Vec<IpNet>,
     pub mode: Mode,
+    /// Host group whose CA issued the proxy's certificates (reported by
+    /// `GET /proxy/v1/info`).
+    pub hostgroup: String,
     /// Trust exactly these roots upstream instead of the system store.
     pub upstream_roots: Option<Vec<CertificateDer<'static>>>,
 }
@@ -182,7 +185,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Running> {
         stop.clone(),
     )));
     {
-        let (app, stop) = (admin::router(store.clone()), stop.clone());
+        let info = admin::ProxyInfo {
+            bind: cfg.bind.to_string(),
+            http_port: http_addr.port(),
+            https_port: https_addr.port(),
+            hostgroup: cfg.hostgroup.clone(),
+            mode: cfg.mode.as_str().to_string(),
+        };
+        let (app, stop) = (admin::router(store.clone(), info), stop.clone());
         tasks.push(tokio::spawn(async move {
             if let Err(e) = axum::serve(admin, app)
                 .with_graceful_shutdown(stop.cancelled_owned())

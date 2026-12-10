@@ -201,7 +201,7 @@ fn stdin_body() -> reqwest::Body {
 
 /// Decode a frame's payload.
 /// Output may be in `data` (background logs) or in `stdout`/`stderr`.
-fn frame_data(f: &ExecFrame, field: &str) -> anyhow::Result<Vec<u8>> {
+pub(super) fn frame_data(f: &ExecFrame, field: &str) -> anyhow::Result<Vec<u8>> {
     if f.encoding == "base64" {
         Ok(base64::engine::general_purpose::STANDARD
             .decode(field.trim())

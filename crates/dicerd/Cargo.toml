@@ -52,6 +52,7 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem
 x509-parser = "0.18"
 time = "0.3"
 ipnet = "2"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile.workspace = true
