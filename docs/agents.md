@@ -101,7 +101,8 @@ that let the agent believe it is logged in:
   with the account details. The proxy sends the real token to
   api.anthropic.com.
 - OpenCode: `~/.local/share/opencode/auth.json` with a placeholder GitHub
-  Copilot entry. The proxy sends the real token to api.githubcopilot.com.
+  Copilot entry. The proxy sends the real token to api.githubcopilot.com;
+  models.opencode.ai and models.dev (model lists) are allowed without it.
 - Copilot CLI: `COPILOT_GITHUB_TOKEN` set to a placeholder in the session.
   The proxy sends the real token to api.githubcopilot.com,
   api.individual.githubcopilot.com and two GitHub API paths
@@ -137,7 +138,9 @@ https://cloudflare-dns.com/dns-query` for the guest helper's DNS and, for
 (get.arkade.dev, github.com, api.github.com, raw.githubusercontent.com,
 objects.githubusercontent.com, release-assets.githubusercontent.com,
 storage.googleapis.com, archive.ubuntu.com, security.ubuntu.com). Nothing
-else is allowed: add rules with `dicer proxy allow HOSTNAME --host ...`
+else is allowed, including the agents' own token refresh endpoints
+(auth.openai.com, platform.claude.com), which only ever see placeholders.
+Add rules with `dicer proxy allow HOSTNAME --host ...`
 for package registries and the like. `dicer vm delete` does not remove the
 client; `dicer proxy client delete HOSTNAME` does.
 
@@ -190,6 +193,10 @@ not used. The files are:
 
 Anything in the VM can read copied credentials, and a VM forked from a
 commit of it inherits them.
+
+Inner HTTPS requests through the proxy are HTTP/1.1 and WebSocket
+upgrades are not passed on, so Codex falls back from WebSockets to HTTPS
+after a few attempts.
 
 ## Flags
 

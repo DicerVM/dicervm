@@ -204,7 +204,11 @@ pub const OPENCODE: Spec = Spec {
         login: Login::GithubCopilot,
         login_file: "auth.json",
         host_file: ".local/share/opencode/auth.json",
-        rules: &[secret_host("api.githubcopilot.com"), host("models.dev")],
+        rules: &[
+            secret_host("api.githubcopilot.com"),
+            host("models.opencode.ai"),
+            host("models.dev"),
+        ],
         env: &[],
     }),
 };
