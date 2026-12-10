@@ -48,6 +48,7 @@ pub use naming::{
     IFNAMSIZ_MAX, is_tap_name, kernel_ip_arg, kernel_ip_arg_with_dns, mac_for, mac_to_string,
     tap_name,
 };
+pub use tap::attach_like_firecracker;
 
 /// Default DNS servers handed to guests when a host group sets none.
 pub const DEFAULT_DNS_SERVERS: [Ipv4Addr; 2] =

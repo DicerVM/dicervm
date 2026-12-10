@@ -616,6 +616,43 @@ impl Manager {
         vm.paused.store(false, Ordering::SeqCst);
     }
 
+    /// Daemon shutdown, after [`Manager::shutdown_all`]: removes every VM's
+    /// network interface (TAP, or namespace + veth in isolated mode) and
+    /// policy chain, then each group's NAT chain and bridge.
+    ///
+    /// Nothing needs them once the VMMs are gone, and `start` re-creates
+    /// them (`init_group`, then `launch` per VM), so a restart is the same
+    /// either way. Tearing down keeps a stopped daemon from leaving routes
+    /// and forwarding rules for addresses no VM answers on, and from
+    /// orphaning them for good when a group is removed from the config
+    /// before the next start. Errors are logged; the next start (or
+    /// `dicer up --force`) cleans up whatever is left.
+    pub async fn release_host_network(&self) {
+        let records: Vec<NodeRecord> = self.store.read(|s| s.nodes.values().cloned().collect());
+        for rec in records.iter().filter(|r| !r.offline) {
+            let Some(g) = self.cfg.group(&rec.group) else {
+                continue;
+            };
+            let net = self.network_for(g, rec.network.as_ref()).ok();
+            if let Err(e) = self
+                .runtime
+                .release_network(&rec.hostname, net.as_ref())
+                .await
+            {
+                tracing::warn!("{}: release network: {e:#}", rec.hostname);
+            }
+        }
+        for g in &self.cfg.host_groups {
+            let res = match g.network_spec() {
+                Ok(net) => self.runtime.teardown_group(&net).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = res {
+                tracing::warn!("host group {}: tear down network: {e:#}", g.name);
+            }
+        }
+    }
+
     // ------------------------------------------------------------ delete / stop
 
     pub async fn delete(&self, host: &str, force: bool) -> ApiResult<bool> {
