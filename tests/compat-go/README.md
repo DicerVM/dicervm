@@ -19,6 +19,10 @@ when the test ends. Most tests share one VM; the rest create their own.
 resume, shutdown and relaunch, commit and fork, and suspend and restore.
 They need a host group that supports persistent VMs and snapshots.
 
+`DICER_PROXY=1` enables the egress proxy admin test. It needs `dicer proxy
+up` running with the daemon's state directory, and creates and deletes its
+own clients, secrets and rules.
+
 With `DICER_RUNTIME=local`, checks that need a real guest are skipped: the
 non-root default user, the secrets mount and the chunked-copy helper.
 

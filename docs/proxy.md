@@ -1,0 +1,202 @@
+# Egress proxy
+
+`dicer proxy up` runs an HTTP(S) proxy next to the daemon. VMs reach the
+internet only through it, and only where an allow rule lets them. It can add
+credentials to requests so the VM never holds them. It follows SlicerVM's
+`slicer proxy` and its admin API.
+
+It is meant for host groups in isolated network mode whose `drop`/`allow`
+lists leave the proxy as the only reachable address. In bridge mode VMs
+have NAT to the internet and do not need the proxy.
+
+## Concepts
+
+- A client is a name and a token. A VM sends the token in
+  `Proxy-Authorization` (curl does this for
+  `HTTPS_PROXY=https://proxy:TOKEN@192.168.222.1:3129`); that is how the
+  proxy knows which client it is. Requests without a valid token get 407.
+- A secret is a credential for one host (exact, `*.suffix` or `*`).
+- An allow rule belongs to a client and names a host, and optionally
+  methods, paths, ports, a TTL and a secret, or `passthrough`. A client
+  with no rules reaches nothing. Rules are checked in the order they were
+  added and the first match wins.
+
+## Setup
+
+The proxy uses the host group's CA (the one VMs trust with `ca: {generate:
+true}`) to issue its own certificate and the certificates it presents when
+it intercepts HTTPS. A host group config:
+
+```yaml
+config:
+  host_groups:
+    - name: sbox
+      count: 0
+      ca:
+        generate: true
+      network:
+        mode: isolated
+        drop: ["0.0.0.0/0"]
+        allow: ["192.168.222.1/32"]
+```
+
+Then, as root:
+
+```sh
+dicer ca init --hostgroup sbox
+dicer proxy up --hostgroup sbox --bind 192.168.222.1 --deny-cidr 192.168.1.0/24
+dicer up dicer.yaml
+```
+
+Flags of `proxy up`:
+
+- `--hostgroup G`: whose CA to use, from `<state-dir>/ca/G/ca.{crt,key}`.
+- `--bind IP` or `--bind IP/PREFIX` (default 192.168.222.1). When no
+  interface has the address, it is added to a dummy interface named `dpx`
+  plus the address in hex (192.168.222.1 gives `dpxc0a8de01`), as a /32 or
+  with the given prefix. An address that another interface already has is
+  left alone. 0.0.0.0 listens everywhere.
+- `--http-port` (3128) and `--https-port` (3129). Both speak the HTTP proxy
+  protocol; on the second the client first makes a TLS connection to the
+  proxy, whose certificate (proxy.crt in the proxy directory) is issued by
+  the group CA for the bind address and every `--san`.
+- `--deny-cidr CIDR` (repeatable): addresses the proxy never connects to,
+  whatever the rules say. The host name is resolved once and the proxy
+  connects only to the addresses it checked; if any of them is denied the
+  request is refused. Include the LAN and, usually, 127.0.0.0/8.
+- `--mode strict|audit` (default strict); see below.
+- `--trace`: debug logs for every stage of a connection: connection
+  accepted, request received, authenticated, rule matched, egress check
+  passed, hijacked connection, wrote CONNECT 200, issued MITM leaf, inner
+  TLS handshake ok, entering MITM tunnel.
+- `--state-dir` (default /var/lib/dicer): the proxy keeps its files in
+  `<state-dir>/proxy`. Use the daemon's state directory so the daemon finds
+  the admin socket.
+- `--seal-key-file` (default `<state-dir>/proxy/mk`).
+- `--san NAME` (repeatable): extra names or addresses for proxy.crt.
+
+## Using it from a VM
+
+```sh
+TOKEN=$(dicer proxy client create web-1)
+dicer proxy allow web-1 --host example.com
+dicer vm exec --env HTTPS_PROXY="https://proxy:$TOKEN@192.168.222.1:3129" \
+  sbox-1 -- curl -sS https://example.com
+```
+
+`HTTP_PROXY=http://:TOKEN@192.168.222.1:3128` works for plain http URLs.
+Clients that do not use the system trust store need the CA file, for
+example `NODE_EXTRA_CA_CERTS=/runner/ca.crt` for Node.js.
+
+## How requests are handled
+
+A CONNECT is checked against the client's rules by host and port (rules
+without ports cover 80 and 443). Without a match it gets 403 in strict
+mode. With a passthrough rule the proxy connects to the destination and
+copies bytes both ways without looking at them, which suits SSH, databases
+and clients that pin certificates. Otherwise the proxy answers 200, ends
+the client's TLS itself with a certificate for the requested name, and
+reads the HTTP/1.1 requests inside. Only HTTP/1.1 is offered in ALPN, so
+HTTP/2 clients fall back to it. Each request is checked against the rules
+again with its method and path; one that matches no rule gets 403. A
+matching request is sent to the destination over TLS verified against the
+host's system CAs, with the response streamed back. Connections stay open
+for further requests.
+
+Plain `http://` requests in absolute form (what clients send to an HTTP
+proxy) go through the same checks.
+
+Paths match exactly, `*` matches any path, and `PREFIX/*` matches anything
+under `PREFIX/`. Requests whose path contains `.` or `..` segments
+(including percent-encoded ones) are refused. Methods compare without case.
+Host patterns match exactly, `*.example.com` matches any subdomain (not
+example.com itself) and `*` matches every host.
+
+When the matching rule names a secret, the client's `Authorization` header
+is removed and the secret's is set. A rule whose secret is missing, or
+whose secret is for a different host, does not match. `Proxy-Authorization`
+and other hop-by-hop headers are never forwarded, and `Host` is set to the
+destination the client connected to.
+
+Rule changes apply to the next request, also on connections already open.
+Expired rules stop matching at once and are removed within ten seconds.
+
+Each decision is logged:
+
+```
+allow client=web-1 method=GET scheme=https host=example.com port=443 path=/ status=200
+deny client=web-1 method=CONNECT scheme=https host=other.example port=443 mode=strict reason=no-rule
+```
+
+## Audit mode
+
+With `--mode audit`, a CONNECT that no rule allows is still answered with
+200 and intercepted. The first request inside is logged with its method and
+path and answered with 403; nothing is sent upstream. Use this to find out
+which paths a workload needs:
+
+```
+deny client=web-1 method=GET scheme=https host=api.example.com port=443 path=/v1/models mode=audit reason=no-rule
+```
+
+If the client does not trust the CA, only the failed TLS handshake is
+logged.
+
+## Secrets
+
+```sh
+dicer proxy secret create llm --host api.example.com --value-file ./token
+dicer proxy allow web-1 --host api.example.com --secret llm
+```
+
+Types: `bearer` (default) sends `Authorization: Bearer VALUE`; `basic` takes
+`user:pass` and sends `Authorization: Basic base64(user:pass)`. The OAuth
+and GitHub App types of SlicerVM are accepted names but are refused with
+"not supported yet". `--value-file` strips trailing whitespace. `--force`
+replaces an existing secret; rules keep pointing at it by name. Values are
+never returned by the API.
+
+## Commands
+
+The management commands go through the daemon's `/proxy/v1` API and take
+the usual `--url`, `--token` and `--token-file`, except that `client create
+--token` sets the new client's token.
+
+- `proxy client create NAME [--token T]`: prints only the token.
+- `proxy client list [--json]`, `proxy client delete NAME`.
+- `proxy allow CLIENT --host H [--secret S] [--method M]... [--path P]...
+  [--port N]... [--ttl 1h] [--passthrough]`. Adding a rule with the same
+  host, methods, paths, ports and passthrough as an existing one updates
+  that rule's secret and expiry.
+- `proxy rules CLIENT [--json]`.
+- `proxy revoke CLIENT --host H`: removes every rule for H. With any of
+  `--method`, `--path`, `--port` or `--passthrough` it removes only the
+  rule created with the same flags.
+- `proxy secret create NAME --host H [--type bearer|basic] (--value V |
+  --value-file F) [--force]`, `proxy secret list [--json]`, `proxy secret
+  delete NAME`.
+
+## Files
+
+In `<state-dir>/proxy` (mode 0700):
+
+- `state.json`: clients (token SHA-256 hashes, not tokens), secrets and
+  rules, sealed with AES-256-GCM. The data key is random and stored
+  encrypted with the master key. A wrong master key stops the proxy at
+  startup with `Open sealed proxy state ...: unwrap data key: cipher:
+  message authentication failed`.
+- `mk`: the master key, 64 hex digits, created 0600 with the first state.
+  An existing state with a missing key is an error rather than a new key.
+- `proxy.crt` and `proxy.key`: the listener certificate, reissued when the
+  CA or the names change or it expires within 7 days.
+- `admin.sock`: the admin API (0600). The daemon passes `/proxy/v1/*` to
+  it and answers 503 `{"error":"proxy is not running"}` when it is absent.
+
+## Differences from SlicerVM
+
+- Only bearer and basic secrets are supported so far.
+- Inner requests are HTTP/1.1 only; WebSocket upgrades through an
+  intercepted connection are not supported (use passthrough).
+- A secret is only injected for requests to its own host.
+- Files live under the daemon's state directory, not the working
+  directory.

@@ -434,22 +434,33 @@ one WebSocket per TCP connection, and raw bytes travel in binary messages both w
 
 ---
 
-## 12. Egress proxy admin `/proxy/v1/*` (M3; 501 until then)
+## 12. Egress proxy admin `/proxy/v1/*`
+
+The daemon checks its own token, then passes the request (without the
+`Authorization` header) to the proxy's admin socket,
+`<state-dir>/proxy/admin.sock`, and streams the answer back. When the socket
+is missing or refuses connections the answer is 503
+`{"error":"proxy is not running"}`. Errors are `{"error": "..."}`. See
+docs/proxy.md.
 
 | Method & path | Status |
 |---|---|
-| `POST /proxy/v1/clients` | 201 |
-| `GET /proxy/v1/clients` | 200 |
-| `GET /proxy/v1/clients/{name}` | 200 |
-| `DELETE /proxy/v1/clients/{name}` | 204 |
-| `POST /proxy/v1/secrets` | 201 |
-| `GET /proxy/v1/secrets` | 200 |
-| `DELETE /proxy/v1/secrets/{name}` | 204 |
-| `POST /proxy/v1/allows` | 201, returns the rule |
-| `DELETE /proxy/v1/allows/{client}/{host}` | 204 |
-| `POST /proxy/v1/allows/revoke` | 204, or 404 if no rule matches |
+| `POST /proxy/v1/clients` `{name, token?}` | 201 `{name, token, created_at}`; 409 name or token taken; 400 bad name |
+| `GET /proxy/v1/clients` | 200 `[{name, created_at}]` |
+| `GET /proxy/v1/clients/{name}` | 200, the client's rules in match order; 404 |
+| `DELETE /proxy/v1/clients/{name}` | 204 (rules go too); 404 |
+| `POST /proxy/v1/secrets` `{name, host, type?, value, source_file?, force?}` | 201 with the secret (no value); 409 exists without `force`; 400 bad value, unknown type, or a type not supported yet (OAuth and GitHub App types) |
+| `GET /proxy/v1/secrets` | 200 `[{name, host, type, created_at, updated_at, adopted_at, refreshed_at}]` |
+| `DELETE /proxy/v1/secrets/{name}` | 204; 404 |
+| `POST /proxy/v1/allows` `{client, host, secret?, methods?, paths?, ports?, ttl_seconds?, passthrough?}` | 201 with the rule; 404 unknown client or secret; 400 passthrough with secret/methods/paths, bad host, path, method or port |
+| `DELETE /proxy/v1/allows/{client}/{host}` | 204 every rule for the host removed; 404 unknown client or no rule for the host |
+| `POST /proxy/v1/allows/revoke` (same body, no TTL) | 204 the rule with the same host, methods, paths, ports and passthrough removed; 404 if none |
 
-Struct definitions: `sdk/proxy.go`.
+Rules are `{host, secret?, methods?, paths?, ports?, expires, passthrough?}`.
+Unset times (`expires`, `updated_at`, ...) are Go's zero time
+`0001-01-01T00:00:00Z`, as the SDKs expect. Hosts are lower-cased and
+methods upper-cased when stored. A rule with the same tuple as an existing
+one replaces it. Struct definitions: `sdk/proxy.go`.
 
 ---
 

@@ -43,6 +43,9 @@ Top level:
   certificates from it. These work on the daemon's state directory
   (`--state-dir`, default /var/lib/dicer) without contacting the daemon, so
   they need root. See docs/running.md.
+- `dicer proxy up --hostgroup G [--bind IP] ...`: run the egress proxy (as
+  root). `dicer proxy client|allow|rules|revoke|secret ...` manage its
+  clients, rules and secrets through the daemon. See docs/proxy.md.
 
 `new`, `service`, `image`, `disk` and `vm route` work without a running
 daemon; `disk` asks the daemon about VM states when it can reach it.
@@ -277,7 +280,10 @@ what it needs when it starts.
   working directory.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
-- `workspace`, `worktree`, `proxy`, the agent launchers (`claude`, `codex`,
+- `proxy client create --token T` sets the new client's token, so the API
+  token has to come from `--token-file` or the environment there. `proxy
+  up` keeps its files in `<state-dir>/proxy`.
+- `workspace`, `worktree`, the agent launchers (`claude`, `codex`,
   `opencode`, `amp`, `copilot`, `pi`), `update` and `activate` print a "not
   implemented yet" error.
 - `new` has no `--storage`, `--storage-size`, `--min` or `--ca`, inlines
