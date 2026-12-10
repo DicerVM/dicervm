@@ -30,7 +30,7 @@ use nftables::stmt::{Match, Operator, Statement};
 use nftables::types::{NfChainPolicy, NfChainType, NfFamily, NfHook};
 
 use crate::ipam::Lease;
-use crate::{Mode, NetworkSpec};
+use crate::{Mode, NetRule, NetworkSpec};
 
 pub const TABLE: &str = "dicer";
 pub const FAMILY: NfFamily = NfFamily::IP;
@@ -216,20 +216,42 @@ pub fn group_teardown(group: &str) -> Nftables<'static> {
     delete_chain(nat_chain_name(group))
 }
 
+/// `meta l4proto { tcp, udp } th dport <port>`.
+fn port_match(port: u16) -> [Statement<'static>; 2] {
+    [
+        Statement::Match(Match {
+            left: meta(MetaKey::L4proto),
+            right: Expression::Named(NamedExpression::Set(vec![
+                SetItem::Element(string("tcp")),
+                SetItem::Element(string("udp")),
+            ])),
+            op: Operator::EQ,
+        }),
+        eq(payload("th", "dport"), Expression::Number(u32::from(port))),
+    ]
+}
+
 /// The rule bodies (without verdict bookkeeping) of one VM's policy chain,
 /// in order:
 ///
 /// 1. isolated mode: drop traffic to the rest of the group's subnet;
-/// 2. drop each `drop` CIDR;
+/// 2. the `allow` (accept) and `drop` entries, most specific first: longer
+///    prefixes before shorter ones, and at the same prefix an entry with a
+///    port before one without. At equal specificity `drop` goes first. So
+///    `drop: [0.0.0.0/0]` with `allow: [192.168.222.1:3128]` lets the VM
+///    reach only that port, and `allow: [10.0.0.0/8]` with
+///    `drop: [10.1.0.0/16]` carves a hole out of the allowed range;
 /// 3. when `allow` is set: accept DNS (tcp/udp 53) to the guest's DNS
-///    servers, accept each `allow` CIDR, drop everything else.
+///    servers (unless a `drop` entry already matched), then drop everything
+///    else.
 ///
-/// With neither list set, everything is accepted.
+/// An entry's port matches both TCP and UDP. With neither list set,
+/// everything is accepted.
 pub fn vm_policy_rules(
     selector: &VmSelector,
     isolated_subnet: Option<Ipv4Net>,
-    allow: &[Ipv4Net],
-    drop: &[Ipv4Net],
+    allow: &[NetRule],
+    drop: &[NetRule],
     dns: &[Ipv4Addr],
 ) -> Vec<Vec<Statement<'static>>> {
     let with = |extra: Vec<Statement<'static>>| {
@@ -244,33 +266,31 @@ pub fn vm_policy_rules(
             Statement::Drop(None),
         ]));
     }
-    for d in drop {
-        rules.push(with(vec![
-            eq(ip_field("daddr"), net(d)),
-            Statement::Drop(None),
-        ]));
+    let mut entries: Vec<(&NetRule, bool)> = drop
+        .iter()
+        .map(|r| (r, false))
+        .chain(allow.iter().map(|r| (r, true)))
+        .collect();
+    // Stable: equal specificity keeps drops (listed first) ahead of allows.
+    entries.sort_by_key(|(r, _)| std::cmp::Reverse(r.specificity()));
+    for (r, accept) in entries {
+        let mut body = vec![eq(ip_field("daddr"), net(&r.net))];
+        if let Some(port) = r.port {
+            body.extend(port_match(port));
+        }
+        body.push(if accept {
+            Statement::Accept(None)
+        } else {
+            Statement::Drop(None)
+        });
+        rules.push(with(body));
     }
     if !allow.is_empty() {
         for server in dns {
-            rules.push(with(vec![
-                eq(ip_field("daddr"), string(server.to_string())),
-                Statement::Match(Match {
-                    left: meta(MetaKey::L4proto),
-                    right: Expression::Named(NamedExpression::Set(vec![
-                        SetItem::Element(string("tcp")),
-                        SetItem::Element(string("udp")),
-                    ])),
-                    op: Operator::EQ,
-                }),
-                eq(payload("th", "dport"), Expression::Number(53)),
-                Statement::Accept(None),
-            ]));
-        }
-        for a in allow {
-            rules.push(with(vec![
-                eq(ip_field("daddr"), net(a)),
-                Statement::Accept(None),
-            ]));
+            let mut body = vec![eq(ip_field("daddr"), string(server.to_string()))];
+            body.extend(port_match(53));
+            body.push(Statement::Accept(None));
+            rules.push(with(body));
         }
         rules.push(with(vec![Statement::Drop(None)]));
     }
@@ -444,12 +464,13 @@ mod tests {
         ]);
         assert_eq!(r[0][0], sel[0]);
         assert_eq!(r[0][1], sel[1]);
+        // Most specific first.
+        assert_eq!(r[0][2]["match"]["right"], "1.2.3.4");
         assert_eq!(
-            r[0][2]["match"]["right"],
+            r[1][2]["match"]["right"],
             json!({"prefix": {"addr": "10.0.0.0", "len": 8}})
         );
-        assert_eq!(r[0][3], json!({"drop": null}));
-        assert_eq!(r[1][2]["match"]["right"], "1.2.3.4");
+        assert_eq!(r[1][3], json!({"drop": null}));
         // Everything else falls through to the accept policy.
         assert!(
             r.iter()
@@ -481,21 +502,21 @@ mod tests {
             json!({"prefix": {"addr": subnet.network().to_string(), "len": 22}})
         );
         assert_eq!(r[0][2], json!({"drop": null}));
-        // 2. DNS.
-        assert_eq!(r[1][1]["match"]["right"], "9.9.9.9");
-        assert_eq!(r[1][2]["match"]["right"], json!({"set": ["tcp", "udp"]}));
+        // 2. The allow list.
         assert_eq!(
-            r[1][3]["match"]["left"],
-            json!({"payload": {"protocol": "th", "field": "dport"}})
-        );
-        assert_eq!(r[1][3]["match"]["right"], 53);
-        assert_eq!(r[1][4], json!({"accept": null}));
-        // 3. The allow list.
-        assert_eq!(
-            r[2][1]["match"]["right"],
+            r[1][1]["match"]["right"],
             json!({"prefix": {"addr": "140.82.112.0", "len": 20}})
         );
-        assert_eq!(r[2][2], json!({"accept": null}));
+        assert_eq!(r[1][2], json!({"accept": null}));
+        // 3. DNS.
+        assert_eq!(r[2][1]["match"]["right"], "9.9.9.9");
+        assert_eq!(r[2][2]["match"]["right"], json!({"set": ["tcp", "udp"]}));
+        assert_eq!(
+            r[2][3]["match"]["left"],
+            json!({"payload": {"protocol": "th", "field": "dport"}})
+        );
+        assert_eq!(r[2][3]["match"]["right"], 53);
+        assert_eq!(r[2][4], json!({"accept": null}));
         // 4. Deny the rest.
         assert_eq!(r[3], json!([iif, {"drop": null}]));
     }
@@ -517,6 +538,49 @@ mod tests {
         assert_eq!(r[1][2], json!({"accept": null}));
         assert_eq!(r[2][1], json!({"drop": null}));
         assert_eq!(r.as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn port_allow_beats_drop_everything() {
+        let sel = VmSelector::Veth { iface: "t".into() };
+        let allow: Vec<NetRule> = ["192.168.222.1:3128", "192.168.222.1:3129"]
+            .map(|s| s.parse().unwrap())
+            .to_vec();
+        let drop: Vec<NetRule> = vec!["0.0.0.0/0".parse().unwrap()];
+        let r = vm_policy_rules(&sel, None, &allow, &drop, &["127.0.0.1".parse().unwrap()]);
+        let r = serde_json::to_value(&r).unwrap();
+        let r = r.as_array().unwrap();
+        assert_eq!(r.len(), 5, "{r:#?}");
+        for (i, port) in [(0, 3128), (1, 3129)] {
+            assert_eq!(r[i][1]["match"]["right"], "192.168.222.1");
+            assert_eq!(r[i][2]["match"]["right"], json!({"set": ["tcp", "udp"]}));
+            assert_eq!(r[i][3]["match"]["right"], port);
+            assert_eq!(r[i][4], json!({"accept": null}));
+        }
+        // Then everything else (DNS included) is dropped.
+        assert_eq!(
+            r[2][1]["match"]["right"],
+            json!({"prefix": {"addr": "0.0.0.0", "len": 0}})
+        );
+        assert_eq!(r[2][2], json!({"drop": null}));
+        assert_eq!(r[3][1]["match"]["right"], "127.0.0.1");
+        assert_eq!(r[4][1], json!({"drop": null}));
+    }
+
+    #[test]
+    fn port_drop_inside_allowed_range() {
+        let sel = VmSelector::Veth { iface: "t".into() };
+        let r = vm_policy_rules(
+            &sel,
+            None,
+            &["10.0.0.5/32".parse().unwrap()],
+            &["10.0.0.5:25".parse().unwrap()],
+            &[],
+        );
+        let r = serde_json::to_value(&r).unwrap();
+        assert_eq!(r[0][3]["match"]["right"], 25);
+        assert_eq!(r[0][4], json!({"drop": null}));
+        assert_eq!(r[1][2], json!({"accept": null}));
     }
 
     #[test]

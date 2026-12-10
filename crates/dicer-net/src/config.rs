@@ -82,6 +82,80 @@ pub fn parse_cidrs(list: &[String]) -> Result<Vec<Ipv4Net>, ConfigError> {
     list.iter().map(|s| parse_cidr(s)).collect()
 }
 
+/// One `allow`/`drop` entry: a destination network and, optionally, a
+/// destination port (matched for both TCP and UDP).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NetRule {
+    pub net: Ipv4Net,
+    pub port: Option<u16>,
+}
+
+impl NetRule {
+    /// A rule for the whole network, any port.
+    pub fn net(net: Ipv4Net) -> Self {
+        NetRule {
+            net: net.trunc(),
+            port: None,
+        }
+    }
+
+    /// How narrow the rule is: longer prefixes first; at the same prefix, a
+    /// rule with a port is narrower than one without.
+    pub fn specificity(&self) -> (u8, bool) {
+        (self.net.prefix_len(), self.port.is_some())
+    }
+}
+
+impl From<Ipv4Net> for NetRule {
+    fn from(net: Ipv4Net) -> Self {
+        NetRule::net(net)
+    }
+}
+
+impl std::fmt::Display for NetRule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.port {
+            Some(p) => write!(f, "{}:{p}", self.net),
+            None => write!(f, "{}", self.net),
+        }
+    }
+}
+
+impl std::str::FromStr for NetRule {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_rule(s)
+    }
+}
+
+/// Parses an `allow`/`drop` entry: `CIDR`, `IP`, `IP:PORT` or `CIDR:PORT`.
+pub fn parse_rule(s: &str) -> Result<NetRule, ConfigError> {
+    let s = s.trim();
+    let (addr, port) = match s.rsplit_once(':') {
+        Some((addr, port)) => {
+            let port: u16 = port
+                .trim()
+                .parse()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| err(format!("bad port in {s:?}")))?;
+            (addr, Some(port))
+        }
+        None => (s, None),
+    };
+    let net = parse_cidr(addr).map_err(|_| {
+        err(format!(
+            "bad rule {s:?} (want CIDR, IP, IP:PORT or CIDR:PORT)"
+        ))
+    })?;
+    Ok(NetRule { net, port })
+}
+
+pub fn parse_rules(list: &[String]) -> Result<Vec<NetRule>, ConfigError> {
+    list.iter().map(|s| parse_rule(s)).collect()
+}
+
 /// Number of addresses in the default macvtap pool.
 pub const MACVTAP_POOL_SIZE: u32 = 35;
 
@@ -201,8 +275,8 @@ impl NetworkSpec {
             gateway,
             range,
             addresses,
-            allow: parse_cidrs(&cfg.allow)?,
-            drop: parse_cidrs(&cfg.drop)?,
+            allow: parse_rules(&cfg.allow)?,
+            drop: parse_rules(&cfg.drop)?,
             dns_servers,
         })
     }
@@ -385,11 +459,61 @@ mod tests {
                 drop: vec!["10.0.0.0/33".into()],
                 ..Default::default()
             },
+            NetworkConfig {
+                allow: vec!["10.0.0.1:0".into()],
+                ..Default::default()
+            },
+            NetworkConfig {
+                allow: vec!["10.0.0.1:65536".into()],
+                ..Default::default()
+            },
+            NetworkConfig {
+                allow: vec!["host:80".into()],
+                ..Default::default()
+            },
         ];
         for cfg in bad {
             assert!(NetworkSpec::from_config("g", &cfg, &[]).is_err(), "{cfg:?}");
         }
         assert!(NetworkSpec::from_config("g", &NetworkConfig::default(), &["x".into()]).is_err());
+    }
+
+    #[test]
+    fn rules_with_ports() {
+        let r = parse_rules(&[
+            "192.168.222.1:3128".into(),
+            " 10.1.2.3/8 : 443 ".into(),
+            "0.0.0.0/0".into(),
+            "1.2.3.4".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            r[0],
+            NetRule {
+                net: "192.168.222.1/32".parse().unwrap(),
+                port: Some(3128)
+            }
+        );
+        assert_eq!(r[0].to_string(), "192.168.222.1/32:3128");
+        assert_eq!(r[1].to_string(), "10.0.0.0/8:443");
+        assert_eq!(r[2], NetRule::net("0.0.0.0/0".parse().unwrap()));
+        assert_eq!(r[3].to_string(), "1.2.3.4/32");
+        // The display form parses back to the same rule.
+        for rule in &r {
+            assert_eq!(&rule.to_string().parse::<NetRule>().unwrap(), rule);
+        }
+        assert!(r[0].specificity() > r[3].specificity());
+        assert!(r[3].specificity() > r[1].specificity());
+
+        let cfg = NetworkConfig {
+            mode: "isolated".into(),
+            drop: vec!["0.0.0.0/0".into()],
+            allow: vec!["192.168.222.1:3128".into(), "192.168.222.1:3129".into()],
+            ..Default::default()
+        };
+        let spec = NetworkSpec::from_config("sbox", &cfg, &[]).unwrap();
+        assert_eq!(spec.allow[1].port, Some(3129));
+        assert_eq!(spec.drop[0].port, None);
     }
 
     #[test]

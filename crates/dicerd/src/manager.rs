@@ -296,10 +296,10 @@ impl Manager {
         let mut spec = g.network_spec()?;
         if let Some(ov) = ov {
             if let Some(a) = &ov.allow {
-                spec.allow = dicer_net::config::parse_cidrs(a)?;
+                spec.allow = dicer_net::config::parse_rules(a)?;
             }
             if let Some(d) = &ov.drop {
-                spec.drop = dicer_net::config::parse_cidrs(d)?;
+                spec.drop = dicer_net::config::parse_rules(d)?;
             }
         }
         Ok(spec)
