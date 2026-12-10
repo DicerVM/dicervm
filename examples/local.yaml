@@ -1,0 +1,14 @@
+# For `dicer up --runtime local`: no VMs, commands run on the host.
+config:
+  host_groups:
+    - name: sbox
+      count: 0
+      vcpu: 2
+      ram_gb: 2
+      persistent: false
+  hypervisor: firecracker
+  api:
+    port: 8080
+    bind_address: 127.0.0.1
+    auth:
+      enabled: true

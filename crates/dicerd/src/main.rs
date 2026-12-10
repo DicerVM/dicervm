@@ -1,0 +1,173 @@
+use anyhow::Context;
+use clap::{Parser, Subcommand, ValueEnum};
+use dicerd::{
+    api::{self, Api},
+    config::{Config, Paths},
+    manager::Manager,
+    runtime::{Runtime, firecracker::FirecrackerRuntime, local::LocalRuntime},
+    store::{Store, write_atomic},
+};
+use std::{path::PathBuf, sync::Arc};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "dicer", version, about = "DicerVM daemon")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum RuntimeKind {
+    /// Firecracker microVMs (needs root, KVM, containerd with devmapper).
+    Firecracker,
+    /// In-process guest agents on the host; no isolation. For development and tests.
+    Local,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the daemon.
+    Up {
+        /// Config file (SlicerVM's slicer.yaml format).
+        #[arg(default_value = "dicer.yaml")]
+        config: PathBuf,
+        #[arg(long, value_enum, default_value = "firecracker")]
+        runtime: RuntimeKind,
+        #[arg(long, default_value = "/var/lib/dicer")]
+        state_dir: PathBuf,
+        #[arg(long, default_value = "/run/dicer")]
+        run_dir: PathBuf,
+        #[arg(long, default_value = "/var/log/dicer")]
+        log_dir: PathBuf,
+        #[arg(long, env = "DICER_FIRECRACKER", default_value = "firecracker")]
+        firecracker: PathBuf,
+        #[arg(
+            long,
+            env = "DICER_CONTAINERD",
+            default_value = "/run/containerd/containerd.sock"
+        )]
+        containerd: PathBuf,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let Cmd::Up {
+        config,
+        runtime,
+        state_dir,
+        run_dir,
+        log_dir,
+        firecracker,
+        containerd,
+    } = Cli::parse().cmd;
+    tokio::runtime::Runtime::new()?.block_on(async move {
+        let cfg = Config::load(&config)?;
+        let paths = Paths {
+            state_dir,
+            run_dir,
+            log_dir,
+        };
+        for d in [&paths.state_dir, &paths.run_dir, &paths.log_dir] {
+            std::fs::create_dir_all(d).with_context(|| format!("create {}", d.display()))?;
+        }
+        let firecracker = which(&firecracker);
+        let rt: Arc<dyn Runtime> = match runtime {
+            RuntimeKind::Firecracker => Arc::new(
+                FirecrackerRuntime::new(cfg.clone(), paths.clone(), firecracker, containerd)
+                    .await?,
+            ),
+            RuntimeKind::Local => Arc::new(LocalRuntime::new(paths.run_dir.join("local"))),
+        };
+        let store = Store::open(&paths.state_file())?;
+        let token = load_token(&paths)?;
+        let mgr = Manager::new(cfg.clone(), paths.clone(), store, rt);
+        mgr.start().await?;
+
+        let shutdown = CancellationToken::new();
+        let unix = !cfg.api.socket.is_empty() || cfg.api.bind_address.starts_with('/');
+        let auth = cfg.api.auth.enabled && !unix;
+        let app = api::router(Api {
+            mgr: mgr.clone(),
+            token: auth.then(|| Arc::new(token)),
+            shutdown: shutdown.clone(),
+        });
+        let stop = {
+            let s = shutdown.clone();
+            async move {
+                tokio::select! {
+                    _ = s.cancelled() => {},
+                    _ = tokio::signal::ctrl_c() => {},
+                    _ = sigterm() => {},
+                }
+            }
+        };
+        if unix {
+            let path = if cfg.api.socket.is_empty() {
+                &cfg.api.bind_address
+            } else {
+                &cfg.api.socket
+            };
+            let _ = std::fs::remove_file(path);
+            let listener =
+                tokio::net::UnixListener::bind(path).with_context(|| format!("bind {path}"))?;
+            tracing::info!("API listening on unix:{path}");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stop)
+                .await?;
+        } else {
+            let addr = format!("{}:{}", cfg.api.bind_address, cfg.api.port);
+            let listener = tokio::net::TcpListener::bind(&addr)
+                .await
+                .with_context(|| format!("bind {addr}"))?;
+            tracing::info!("API listening on http://{addr}");
+            axum::serve(listener, app)
+                .with_graceful_shutdown(stop)
+                .await?;
+        }
+        tracing::info!("shutting down VMs");
+        mgr.shutdown_all().await;
+        Ok(())
+    })
+}
+
+async fn sigterm() {
+    if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        s.recv().await;
+    }
+}
+
+/// Read the API token, creating a random one on first start.
+fn load_token(paths: &Paths) -> anyhow::Result<String> {
+    let path = paths.token_file();
+    if let Ok(t) = std::fs::read_to_string(&path)
+        && !t.trim().is_empty()
+    {
+        return Ok(t.trim().to_string());
+    }
+    use rand::Rng;
+    let bytes: [u8; 32] = rand::rng().random();
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    write_atomic(&path, format!("{token}\n").as_bytes(), 0o640)?;
+    tracing::info!("wrote new API token to {}", path.display());
+    Ok(token)
+}
+
+/// Resolve a bare binary name against PATH.
+fn which(p: &std::path::Path) -> PathBuf {
+    if p.components().count() > 1 {
+        return p.to_path_buf();
+    }
+    std::env::var_os("PATH")
+        .and_then(|path| {
+            std::env::split_paths(&path)
+                .map(|d| d.join(p))
+                .find(|c| c.is_file())
+        })
+        .unwrap_or_else(|| p.to_path_buf())
+}

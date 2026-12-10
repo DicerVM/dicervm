@@ -1,0 +1,17 @@
+config:
+  host_groups:
+    - name: sbox
+      count: 0
+      vcpu: 2
+      ram_gb: 2
+      network:
+        bridge: brsbox0
+        tap_prefix: sbox
+        gateway: 192.168.137.1/24
+  image: ghcr.io/dicervm/dicer-systemd:6.1-x86_64-latest
+  hypervisor: firecracker
+  api:
+    port: 8080
+    bind_address: 127.0.0.1
+    auth:
+      enabled: true
