@@ -5,6 +5,9 @@ pub const WINDOW_SIZE: u8 = 0x02;
 pub const SHUTDOWN: u8 = 0x03;
 pub const HEARTBEAT: u8 = 0x04;
 pub const SESSION_CLOSE: u8 = 0x05;
+/// DicerVM extension, sent only in command mode (`cmd=` on the shell URL):
+/// the command's exit code as an `i32` BE, just before [`SESSION_CLOSE`].
+pub const EXIT: u8 = 0x06;
 
 pub const HEADER_LEN: usize = 5;
 
@@ -43,6 +46,11 @@ pub fn window_size(payload: &[u8]) -> Option<(u32, u32)> {
     let cols = u32::from_be_bytes(payload[0..4].try_into().ok()?);
     let rows = u32::from_be_bytes(payload[4..8].try_into().ok()?);
     Some((cols, rows))
+}
+
+/// Parse an EXIT payload.
+pub fn exit_code(payload: &[u8]) -> Option<i32> {
+    Some(i32::from_be_bytes(payload.get(..4)?.try_into().ok()?))
 }
 
 #[cfg(test)]

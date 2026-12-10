@@ -396,6 +396,14 @@ Returns 101. All messages are binary; text messages are ignored. Each frame is
 | 0x04 | HEARTBEAT | client → server (every 30 s) | none |
 | 0x05 | SESSION_CLOSE | server → client | none |
 
+DicerVM extension (`dicer vm exec --tty`): when the URL carries `cmd`, the
+PTY runs that command instead of a login shell. `args` and `env` may be
+repeated as in exec, `shell` names the interpreter (`<shell> -lc "<cmd
+args…>"`) and an empty or missing `shell` runs the program directly. Once the
+command has exited and its output has been sent, the server sends a frame of
+type 0x06 (EXIT) whose payload is the exit code as an i32 BE, then
+SESSION_CLOSE. The SDKs never send `cmd`, so they never see EXIT.
+
 ---
 
 ## 11. Port forward: WebSocket `GET /vm/{h}/forward`

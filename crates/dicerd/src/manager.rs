@@ -252,10 +252,7 @@ impl Manager {
                 if self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
                     let limit = self.cfg.shutdown_timeout();
                     if tokio::time::timeout(limit, inst.wait_exit()).await.is_err() {
-                        tracing::warn!(
-                            "{}: did not stop within {limit:?}; killing",
-                            vm.hostname
-                        );
+                        tracing::warn!("{}: did not stop within {limit:?}; killing", vm.hostname);
                     }
                 }
                 inst.kill().await;

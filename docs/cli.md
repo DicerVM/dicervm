@@ -57,9 +57,9 @@ Top level:
 - `ready HOST [--agent | --userdata] [--timeout 5m] [--interval 100ms]`
 - `tag list HOST`, `tag add HOST --tag T...`, `tag remove HOST --tag T...`,
   `tag replace HOST [--tag T...]`, `tag name HOST NAME`
-- `exec HOST [--uid --gid --cwd --shell --env K=V --stdin] [--] CMD [ARGS...]`
+- `exec HOST [--uid --gid --cwd --shell --env K=V --stdin --tty] [--] CMD [ARGS...]`
 - `cp SRC DST [-r] [--mode binary|tar] [--uid --gid --permissions] [--exclude G]`
-- `shell HOST [--uid --gid --cwd --shell]`
+- `shell HOST [--uid --gid --cwd --shell --bootstrap CMD]`
 - `forward HOST -L SPEC...`
 - `bg exec|list|info|logs|kill|wait|remove`
 - `commit HOST [--tag T] [--label k=v] [--cache-key K] [--memory] [--json | --quiet]`
@@ -88,6 +88,13 @@ already has data or has been closed. An idle pipe is ignored. `--stdin` always
 attaches it and `--stdin=false` never does. Input is streamed while the
 command runs.
 
+`--tty` (`-t`) runs the command on a terminal in the guest, for programs that
+need one (editors, `top`, REPLs, `sudo` prompts). stdout and stderr arrive
+merged, the local terminal is put in raw mode while the command runs, window
+size changes are passed on, and Ctrl+] detaches. The exit code is still the
+command's. It goes over the shell WebSocket rather than the exec API, so it
+needs a DicerVM guest agent.
+
 ## cp
 
 One side is `HOST:path`, the other a local path. Placement follows `cp`: a
@@ -104,6 +111,10 @@ Opens a terminal in the VM over a WebSocket. The local terminal is put in raw
 mode, window size changes are sent to the guest, and Ctrl+] ends the session.
 When stdin is not a terminal, its contents are typed into the shell and an
 end-of-file (Ctrl+D) is sent after them.
+
+`--bootstrap CMD` types CMD and Enter into the shell as soon as it is open,
+for example `--bootstrap 'tmux attach -t demo'`. The shell stays open after
+the command, unless the command itself ends it (`--bootstrap 'htop; exit'`).
 
 ## forward
 
@@ -147,8 +158,7 @@ command line is kept.
 - `vm fork` sets the friendly name with a tag update after the fork, because
   the fork API drops `name=` tags.
 - `vm top` prints one table and exits.
-- `vm shell --bootstrap`, `vm exec --tty` and copy exclusion via
-  `.slicerignore` are not supported.
+- Copy exclusion via `.slicerignore` is not supported.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
 - `workspace`, `worktree`, `proxy`, the agent launchers (`claude`, `codex`,

@@ -1,8 +1,11 @@
-//! `vm shell`: an interactive terminal over the shell WebSocket.
+//! `vm shell`: an interactive terminal over the shell WebSocket. Also used
+//! by `vm exec --tty`, which runs one command on the guest PTY.
 
 use super::client::{Client, query, seg};
 use clap::Args;
-use dicer_types::shell::{DATA, HEARTBEAT, SESSION_CLOSE, SHUTDOWN, WINDOW_SIZE, decode, encode};
+use dicer_types::shell::{
+    DATA, EXIT, HEARTBEAT, SESSION_CLOSE, SHUTDOWN, WINDOW_SIZE, decode, encode, exit_code,
+};
 use futures::{SinkExt, StreamExt};
 use std::io::{IsTerminal, Write};
 use tokio::io::AsyncReadExt;
@@ -27,6 +30,9 @@ pub struct ShellArgs {
     /// Shell to run (default: the user's login shell).
     #[arg(long)]
     pub shell: Option<String>,
+    /// Command typed into the shell once connected, e.g. `tmux attach`.
+    #[arg(long)]
+    pub bootstrap: Option<String>,
 }
 
 /// Restores the terminal when dropped.
@@ -71,82 +77,115 @@ pub async fn run(c: &Client, a: &ShellArgs) -> anyhow::Result<i32> {
     }
     let tty = std::io::stdin().is_terminal();
     eprintln!("Connecting to VM: {host}");
-    let mut ws = c
-        .websocket(&format!("/vm/{}/shell{}", seg(&host), query(q)), &[])
-        .await?;
-    if tty {
-        eprintln!("Connected! Press Ctrl+] to exit.");
-    }
-    let raw = if tty { RawMode::enable() } else { None };
+    let path = format!("/vm/{}/shell{}", seg(&host), query(q));
+    let session = Session {
+        tty,
+        bootstrap: a.bootstrap.as_deref(),
+        announce: true,
+    };
+    session.run(c, &path).await?;
+    Ok(0)
+}
 
-    ws.send(Message::Binary(window_size().into())).await?;
-    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
-    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
-    heartbeat.tick().await;
-    let mut stdin = tokio::io::stdin();
-    let mut buf = vec![0u8; 8192];
-    let mut stdin_open = true;
-    let mut out = std::io::stdout();
+/// One WebSocket terminal session.
+pub struct Session<'a> {
+    /// Local stdin is a terminal: raw mode, Ctrl+] to leave.
+    pub tty: bool,
+    /// Typed into the remote terminal (followed by Enter) once connected.
+    pub bootstrap: Option<&'a str>,
+    /// Print connection messages.
+    pub announce: bool,
+}
 
-    let result: anyhow::Result<()> = async {
-        loop {
-            tokio::select! {
-                msg = ws.next() => {
-                    let Some(msg) = msg else { break };
-                    match msg? {
-                        Message::Binary(b) => {
-                            let frames = decode(&b).map_err(anyhow::Error::msg)?;
-                            for (kind, payload) in frames {
-                                match kind {
-                                    DATA => {
-                                        out.write_all(payload)?;
-                                        out.flush()?;
+impl Session<'_> {
+    /// Runs the session; returns the exit code from an EXIT frame, if the
+    /// server sent one (command mode).
+    pub async fn run(&self, c: &Client, path: &str) -> anyhow::Result<Option<i32>> {
+        let tty = self.tty;
+        let mut ws = c.websocket(path, &[]).await?;
+        if tty && self.announce {
+            eprintln!("Connected! Press Ctrl+] to exit.");
+        }
+        let raw = if tty { RawMode::enable() } else { None };
+
+        let _ = ws.send(Message::Binary(window_size().into())).await;
+        if let Some(b) = self.bootstrap {
+            let line = format!("{b}\n");
+            let _ = ws
+                .send(Message::Binary(encode(DATA, line.as_bytes()).into()))
+                .await;
+        }
+        let mut winch =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(30));
+        heartbeat.tick().await;
+        let mut stdin = tokio::io::stdin();
+        let mut buf = vec![0u8; 8192];
+        let mut stdin_open = true;
+        let mut out = std::io::stdout();
+        let mut code = None;
+
+        let result: anyhow::Result<()> = async {
+            loop {
+                tokio::select! {
+                    msg = ws.next() => {
+                        let Some(msg) = msg else { break };
+                        match msg? {
+                            Message::Binary(b) => {
+                                let frames = decode(&b).map_err(anyhow::Error::msg)?;
+                                for (kind, payload) in frames {
+                                    match kind {
+                                        DATA => {
+                                            out.write_all(payload)?;
+                                            out.flush()?;
+                                        }
+                                        EXIT => code = exit_code(payload),
+                                        SESSION_CLOSE => return Ok(()),
+                                        _ => {}
                                     }
-                                    SESSION_CLOSE => return Ok(()),
-                                    _ => {}
                                 }
                             }
+                            Message::Close(_) => break,
+                            _ => {}
                         }
-                        Message::Close(_) => break,
-                        _ => {}
                     }
-                }
-                n = stdin.read(&mut buf), if stdin_open => {
-                    let n = n?;
-                    if n == 0 {
-                        stdin_open = false;
-                        if !tty {
-                            // End of piped input: send EOT so the remote shell exits.
-                            ws.send(Message::Binary(encode(DATA, &[0x04]).into())).await?;
+                    n = stdin.read(&mut buf), if stdin_open => {
+                        let n = n?;
+                        if n == 0 {
+                            stdin_open = false;
+                            if !tty {
+                                // End of piped input: send EOT so the remote side sees EOF.
+                                let _ = ws.send(Message::Binary(encode(DATA, &[0x04]).into())).await;
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    let data = &buf[..n];
-                    if tty && let Some(pos) = data.iter().position(|&b| b == ESCAPE) {
-                        if pos > 0 {
-                            ws.send(Message::Binary(encode(DATA, &data[..pos]).into())).await?;
+                        let data = &buf[..n];
+                        if tty && let Some(pos) = data.iter().position(|&b| b == ESCAPE) {
+                            if pos > 0 {
+                                let _ = ws.send(Message::Binary(encode(DATA, &data[..pos]).into())).await;
+                            }
+                            let _ = ws.send(Message::Binary(encode(SHUTDOWN, &[]).into())).await;
+                            let _ = ws.close(None).await;
+                            return Ok(());
                         }
-                        ws.send(Message::Binary(encode(SHUTDOWN, &[]).into())).await?;
-                        let _ = ws.close(None).await;
-                        return Ok(());
+                        let _ = ws.send(Message::Binary(encode(DATA, data).into())).await;
                     }
-                    ws.send(Message::Binary(encode(DATA, data).into())).await?;
-                }
-                _ = winch.recv() => {
-                    ws.send(Message::Binary(window_size().into())).await?;
-                }
-                _ = heartbeat.tick() => {
-                    ws.send(Message::Binary(encode(HEARTBEAT, &[]).into())).await?;
+                    _ = winch.recv() => {
+                        let _ = ws.send(Message::Binary(window_size().into())).await;
+                    }
+                    _ = heartbeat.tick() => {
+                        let _ = ws.send(Message::Binary(encode(HEARTBEAT, &[]).into())).await;
+                    }
                 }
             }
+            Ok(())
         }
-        Ok(())
+        .await;
+        drop(raw);
+        if tty && self.announce {
+            eprintln!("\r\nConnection closed.");
+        }
+        result?;
+        Ok(code)
     }
-    .await;
-    drop(raw);
-    if tty {
-        eprintln!("\r\nConnection closed.");
-    }
-    result?;
-    Ok(0)
 }

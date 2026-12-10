@@ -151,7 +151,7 @@ fn vm_add_list_describe_exec_tag_delete() {
         "--",
         "/nonexistent-binary",
     ]);
-    assert_eq!(out.status.code(), Some(127));
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
     assert_eq!(
         d.ok(&[
             "vm", "exec", "dev", "--shell", "", "--env", "FOO=bar", "printenv", "FOO"
@@ -546,6 +546,44 @@ fn shell_with_piped_input() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
+}
+
+#[test]
+fn shell_bootstrap_and_exec_tty() {
+    let d = Daemon::start();
+    d.add("tty");
+    let out = d.cmd(&[
+        "shell",
+        "tty",
+        "--shell",
+        "/bin/sh",
+        "--bootstrap",
+        "echo boot-$((40+2)); exit",
+    ]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("boot-42"), "{stdout}");
+
+    let out = d.cmd(&[
+        "vm",
+        "exec",
+        "tty",
+        "--tty",
+        "--env",
+        "FOO=bar",
+        "--",
+        "test -t 1 && echo is-a-tty $FOO; exit 3",
+    ]);
+    assert_eq!(out.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("is-a-tty bar"), "{stdout}");
+
+    // Without --tty, stdout is a pipe.
+    let out = d.cmd(&["vm", "exec", "tty", "--", "test -t 1 || echo not-a-tty"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("not-a-tty"));
+
+    let out = d.cmd(&["vm", "exec", "tty", "-t", "--shell", "", "/no/such/prog"]);
+    assert_eq!(out.status.code(), Some(127), "{out:?}");
 }
 
 #[test]
