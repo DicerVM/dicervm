@@ -14,6 +14,7 @@ pub mod forward;
 pub mod fs;
 pub mod health;
 pub mod process;
+pub mod proxy;
 pub mod shell;
 pub mod state;
 pub mod stats;
@@ -26,6 +27,15 @@ use axum::{
     routing::{get, post},
 };
 pub use state::AppState;
+
+/// Logs to stderr, filtered by `RUST_LOG` (default `info`).
+pub fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .try_init();
+}
 
 pub fn router(state: AppState) -> Router {
     Router::new()

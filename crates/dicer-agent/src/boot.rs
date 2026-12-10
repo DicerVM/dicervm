@@ -243,7 +243,9 @@ pub async fn run(boot: Arc<Boot>, state: AppState) {
     if !cfg.hostname.is_empty() {
         step("hostname", apply_hostname(p, &cfg.hostname));
     }
-    if !cfg.dns_servers.is_empty() {
+    if crate::proxy::manages_resolv_conf() {
+        tracing::info!("boot: dns: left to the proxy helper");
+    } else if !cfg.dns_servers.is_empty() {
         step("dns", apply_dns(&p.etc, &cfg.dns_servers));
     }
     for fixup in &cfg.fixups {
