@@ -1,0 +1,314 @@
+//! Firecracker process management.
+//!
+//! The Firecracker API is driven through the `firecracker` crate. Processes are
+//! spawned here rather than with its process builder so that the serial console
+//! (Firecracker's stdout) can be written to a per-VM log file.
+
+pub mod vsock;
+
+use anyhow::{Context, bail};
+use firecracker::sdk::{
+    Vm, VmBuilder,
+    types::{
+        BootSource, Drive, MachineConfiguration, NetworkInterface, SnapshotCreateParams,
+        SnapshotLoadParams, Vsock,
+    },
+};
+use std::{
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::process::{Child, Command};
+
+/// Guest CID used for every VM (each VM has its own vsock device, so CIDs don't clash).
+pub const GUEST_CID: u32 = 3;
+
+/// Kernel arguments for a microVM booting systemd from `/dev/vda`.
+pub const BASE_BOOT_ARGS: &str =
+    "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda rw init=/sbin/init";
+
+#[derive(Debug, Clone)]
+pub struct FirecrackerConfig {
+    /// Path to the `firecracker` binary.
+    pub binary: PathBuf,
+}
+
+/// Everything needed to boot one VM.
+#[derive(Debug, Clone)]
+pub struct VmSpec {
+    pub id: String,
+    pub vcpus: u32,
+    pub mem_mib: u64,
+    pub kernel: PathBuf,
+    pub boot_args: String,
+    pub root_disk: PathBuf,
+    /// TAP device name and guest MAC; `None` for VMs without networking.
+    pub tap: Option<(String, [u8; 6])>,
+    /// Directory for the API socket, vsock socket and snapshot files.
+    pub run_dir: PathBuf,
+    /// Serial console log (appended).
+    pub console_log: PathBuf,
+    /// Track dirty pages so memory snapshots can be taken later.
+    pub track_dirty_pages: bool,
+}
+
+impl VmSpec {
+    pub fn api_socket(&self) -> PathBuf {
+        self.run_dir.join("firecracker.sock")
+    }
+    pub fn vsock_socket(&self) -> PathBuf {
+        self.run_dir.join("vsock.sock")
+    }
+}
+
+/// Format a MAC address as `aa:bb:cc:dd:ee:ff`.
+pub fn format_mac(mac: &[u8; 6]) -> String {
+    mac.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Build the full kernel command line.
+pub fn boot_args(ip_arg: Option<&str>, extra: &[&str]) -> String {
+    let mut parts = vec![BASE_BOOT_ARGS.to_string()];
+    if let Some(ip) = ip_arg {
+        parts.push(ip.to_string());
+    }
+    parts.extend(extra.iter().map(|s| s.to_string()));
+    parts.join(" ")
+}
+
+/// A running Firecracker process with a configured VM.
+pub struct Machine {
+    child: Child,
+    vm: Vm,
+    pub spec: VmSpec,
+}
+
+async fn spawn_process(cfg: &FirecrackerConfig, spec: &VmSpec) -> anyhow::Result<Child> {
+    std::fs::create_dir_all(&spec.run_dir)
+        .with_context(|| format!("create {}", spec.run_dir.display()))?;
+    if let Some(parent) = spec.console_log.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    for s in [spec.api_socket(), spec.vsock_socket()] {
+        let _ = std::fs::remove_file(s);
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&spec.console_log)?;
+    let mut cmd = Command::new(&cfg.binary);
+    cmd.arg("--api-sock")
+        .arg(spec.api_socket())
+        .arg("--id")
+        .arg(&spec.id)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .kill_on_drop(false);
+    // SAFETY: setsid is async-signal-safe. A new session keeps terminal signals
+    // aimed at the daemon away from the VMM.
+    unsafe {
+        cmd.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("spawn {}", cfg.binary.display()))?;
+
+    // Wait for the API socket.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !spec.api_socket().exists() {
+        if let Some(status) = child.try_wait()? {
+            bail!(
+                "firecracker exited during startup ({status}); see {}",
+                spec.console_log.display()
+            );
+        }
+        if tokio::time::Instant::now() > deadline {
+            let _ = child.start_kill();
+            bail!("timed out waiting for {}", spec.api_socket().display());
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(child)
+}
+
+impl Machine {
+    /// Spawn Firecracker, configure the VM and boot it.
+    pub async fn launch(cfg: &FirecrackerConfig, spec: VmSpec) -> anyhow::Result<Self> {
+        let mut child = spawn_process(cfg, &spec).await?;
+        let vcpus = NonZeroU64::new(spec.vcpus.max(1) as u64).unwrap();
+        let mut b = VmBuilder::new(spec.api_socket())
+            .boot_source(BootSource {
+                kernel_image_path: spec.kernel.display().to_string(),
+                boot_args: Some(spec.boot_args.clone()),
+                initrd_path: None,
+            })
+            .machine_config(MachineConfiguration {
+                vcpu_count: vcpus,
+                mem_size_mib: spec.mem_mib as i64,
+                smt: false,
+                track_dirty_pages: spec.track_dirty_pages,
+                cpu_template: None,
+                huge_pages: None,
+            })
+            .root_drive(Drive {
+                drive_id: "rootfs".into(),
+                partuuid: None,
+                is_root_device: true,
+                cache_type: Default::default(),
+                is_read_only: Some(false),
+                path_on_host: Some(spec.root_disk.display().to_string()),
+                rate_limiter: None,
+                io_engine: Default::default(),
+                socket: None,
+            })
+            .vsock(Vsock {
+                guest_cid: GUEST_CID as i64,
+                uds_path: spec.vsock_socket().display().to_string(),
+                vsock_id: None,
+            });
+        if let Some((tap, mac)) = &spec.tap {
+            b = b.network_interface(NetworkInterface {
+                iface_id: "eth0".into(),
+                host_dev_name: tap.clone(),
+                guest_mac: Some(format_mac(mac)),
+                rx_rate_limiter: None,
+                tx_rate_limiter: None,
+            });
+        }
+        match b.start().await {
+            Ok(vm) => Ok(Self { child, vm, spec }),
+            Err(e) => {
+                let _ = child.kill().await;
+                Err(anyhow::anyhow!("configure firecracker: {e}"))
+            }
+        }
+    }
+
+    /// Spawn Firecracker and restore a snapshot taken with [`Machine::snapshot`].
+    pub async fn restore(
+        cfg: &FirecrackerConfig,
+        spec: VmSpec,
+        snapshot: &Path,
+        memory: &Path,
+    ) -> anyhow::Result<Self> {
+        let mut child = spawn_process(cfg, &spec).await?;
+        let params = SnapshotLoadParams {
+            snapshot_path: snapshot.display().to_string(),
+            mem_file_path: Some(memory.display().to_string()),
+            mem_backend: None,
+            enable_diff_snapshots: None,
+            track_dirty_pages: Some(spec.track_dirty_pages),
+            resume_vm: Some(true),
+            network_overrides: vec![],
+        };
+        match firecracker::sdk::restore(spec.api_socket(), params).await {
+            Ok(vm) => Ok(Self { child, vm, spec }),
+            Err(e) => {
+                let _ = child.kill().await;
+                Err(anyhow::anyhow!("restore snapshot: {e}"))
+            }
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    pub async fn pause(&self) -> anyhow::Result<()> {
+        self.vm
+            .pause()
+            .await
+            .map_err(|e| anyhow::anyhow!("pause: {e}"))
+    }
+
+    pub async fn resume(&self) -> anyhow::Result<()> {
+        self.vm
+            .resume()
+            .await
+            .map_err(|e| anyhow::anyhow!("resume: {e}"))
+    }
+
+    /// Take a full snapshot. The VM must be paused.
+    pub async fn snapshot(&self, snapshot: &Path, memory: &Path) -> anyhow::Result<()> {
+        self.vm
+            .client()
+            .create_snapshot()
+            .body(SnapshotCreateParams {
+                snapshot_path: snapshot.display().to_string(),
+                mem_file_path: memory.display().to_string(),
+                snapshot_type: None,
+            })
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("snapshot: {e}"))?;
+        Ok(())
+    }
+
+    /// Ask the guest to reboot via Ctrl-Alt-Del (x86 only). With `reboot=k`
+    /// a guest reboot makes Firecracker exit.
+    pub async fn ctrl_alt_del(&self) -> anyhow::Result<()> {
+        self.vm
+            .send_ctrl_alt_del()
+            .await
+            .map_err(|e| anyhow::anyhow!("send ctrl-alt-del: {e}"))
+    }
+
+    /// Has the VMM exited?
+    pub fn try_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Wait for the VMM to exit.
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// Wait up to `timeout` for the VMM to exit, then kill it.
+    pub async fn stop(&mut self, timeout: Duration) {
+        if tokio::time::timeout(timeout, self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
+        let _ = std::fs::remove_file(self.spec.api_socket());
+        let _ = std::fs::remove_file(self.spec.vsock_socket());
+    }
+
+    pub async fn kill(&mut self) {
+        self.stop(Duration::ZERO).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mac_format() {
+        assert_eq!(
+            format_mac(&[0x02, 0xfc, 0, 1, 0xab, 0xff]),
+            "02:fc:00:01:ab:ff"
+        );
+    }
+
+    #[test]
+    fn args() {
+        let a = boot_args(
+            Some("ip=10.0.0.2::10.0.0.1:255.255.255.0:vm-1:eth0:off"),
+            &["quiet"],
+        );
+        assert!(a.starts_with("console=ttyS0"));
+        assert!(a.ends_with("eth0:off quiet"));
+    }
+}
