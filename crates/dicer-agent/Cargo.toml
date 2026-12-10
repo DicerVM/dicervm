@@ -4,6 +4,8 @@ description = "DicerVM guest agent: serves exec, cp, fs, shell and forward over 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 dicer-types.workspace = true
