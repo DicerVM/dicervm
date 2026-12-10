@@ -1,15 +1,15 @@
-//! The admin API, `/proxy/v1/*`, served on a Unix socket. The daemon
-//! brokers its own `/proxy/v1/*` routes here.
+//! The admin API, `/proxy/v1/*`, served by the daemon.
 
+use crate::Proxy;
 use crate::rules::Rule;
 use crate::state::{ClientInfo, NewRule, NewSecret, SecretInfo, Store, StoreError};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{any, delete, get, post},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned};
@@ -193,9 +193,9 @@ fn required(field: &str, v: &str) -> Result<(), ApiError> {
 
 type St = State<Arc<Store>>;
 
-/// `GET /proxy/v1/info` (DicerVM extension): where the proxy listens and
-/// which host group's CA it uses, so clients can configure guests.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// `GET /proxy/v1/info` (DicerVM extension): where a host group's proxy
+/// listens, so clients can configure guests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxyInfo {
     /// The listen address (may be unspecified, 0.0.0.0).
     pub bind: String,
@@ -205,15 +205,48 @@ pub struct ProxyInfo {
     pub mode: String,
 }
 
-pub fn router(store: Arc<Store>, info: ProxyInfo) -> Router {
+#[derive(Deserialize)]
+struct InfoQuery {
+    #[serde(default)]
+    hostgroup: Option<String>,
+}
+
+/// `?hostgroup=G` picks a host group's listeners. Without it the only
+/// one is returned, or 400 when there are several.
+async fn info(State(p): State<Proxy>, Query(q): Query<InfoQuery>) -> Result<Response, ApiError> {
+    let all = p.listeners();
+    match q.hostgroup.as_deref().filter(|g| !g.is_empty()) {
+        Some(g) => match all.iter().find(|l| l.hostgroup == g) {
+            Some(l) => Ok(Json(l.clone()).into_response()),
+            None => Err(ApiError(
+                StatusCode::NOT_FOUND,
+                format!("host group {g} has no proxy"),
+            )),
+        },
+        None => match all.as_slice() {
+            [] => Err(ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "proxy is not running".into(),
+            )),
+            [one] => Ok(Json(one.clone()).into_response()),
+            _ => {
+                let names: Vec<&str> = all.iter().map(|l| l.hostgroup.as_str()).collect();
+                Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "several host groups have a proxy ({}); pass ?hostgroup=",
+                        names.join(", ")
+                    ),
+                ))
+            }
+        },
+    }
+}
+
+/// The admin routes. Other paths under `/proxy/v1/` get 404.
+pub fn router(proxy: Proxy) -> Router {
     Router::new()
-        .route(
-            "/proxy/v1/info",
-            get(move || {
-                let info = info.clone();
-                async move { Json(info) }
-            }),
-        )
+        .route("/proxy/v1/info", get(info))
         .route("/proxy/v1/clients", get(list_clients).post(create_client))
         .route(
             "/proxy/v1/clients/{name}",
@@ -224,8 +257,11 @@ pub fn router(store: Arc<Store>, info: ProxyInfo) -> Router {
         .route("/proxy/v1/allows", post(add_allow))
         .route("/proxy/v1/allows/revoke", post(revoke_tuple))
         .route("/proxy/v1/allows/{client}/{host}", delete(revoke_host))
-        .fallback(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) })
-        .with_state(store)
+        .route(
+            "/proxy/v1/{*rest}",
+            any(|| async { ApiError(StatusCode::NOT_FOUND, "not found".into()) }),
+        )
+        .with_state(proxy)
 }
 
 async fn list_clients(State(s): St) -> Json<Vec<ClientInfo>> {

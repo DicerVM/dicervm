@@ -5,7 +5,10 @@
 //! HTTPS is intercepted with leaves issued by the host group CA so that
 //! method and path can be checked and credentials injected; passthrough
 //! rules splice TCP instead. State (clients, secrets, rules) is sealed on
-//! disk and managed through an admin API on a Unix socket.
+//! disk and managed through the admin API ([`Proxy::admin_router`]).
+//!
+//! One [`Proxy`] holds the store and serves the listeners of any number of
+//! host groups, each with its own CA, address, deny list and mode.
 
 pub mod admin;
 pub mod egress;
@@ -19,19 +22,20 @@ pub mod server;
 pub mod state;
 pub mod tls;
 
-use anyhow::Context;
+use anyhow::{Context, bail};
 use ipnet::IpNet;
 use rustls::pki_types::CertificateDer;
 use std::{
     net::{IpAddr, SocketAddr},
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, RwLock},
     time::Duration,
 };
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+pub use admin::ProxyInfo;
 pub use state::Store;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,170 +68,238 @@ impl std::str::FromStr for Mode {
     }
 }
 
-pub struct Config {
-    /// Directory for state.json, proxy.crt/key and admin.sock.
+/// Where the shared state lives.
+pub struct StoreConfig {
+    /// Directory for state.json and the listener certificates.
     pub dir: PathBuf,
     /// Master key file for the sealed state.
     pub seal_key_file: PathBuf,
+    /// Trust exactly these roots upstream instead of the system store.
+    pub upstream_roots: Option<Vec<CertificateDer<'static>>>,
+}
+
+/// One host group's pair of listeners.
+pub struct ListenerConfig {
+    /// Host group whose CA issues the listener's certificates.
+    pub hostgroup: String,
     /// Host group CA, PEM.
     pub ca_cert_pem: String,
     pub ca_key_pem: String,
     pub bind: IpAddr,
-    /// 0 picks a free port (tests).
+    /// 0 picks a free port.
     pub http_port: u16,
     pub https_port: u16,
     /// Extra names for the listener certificate (the bind IP is always in).
     pub sans: Vec<String>,
     pub deny_cidrs: Vec<IpNet>,
     pub mode: Mode,
-    /// Host group whose CA issued the proxy's certificates (reported by
-    /// `GET /proxy/v1/info`).
-    pub hostgroup: String,
-    /// Trust exactly these roots upstream instead of the system store.
-    pub upstream_roots: Option<Vec<CertificateDer<'static>>>,
+    /// Log every stage of each connection at info level.
+    pub trace: bool,
 }
 
-impl Config {
-    pub fn state_file(&self) -> PathBuf {
-        self.dir.join("state.json")
-    }
-    pub fn admin_socket(&self) -> PathBuf {
-        self.dir.join("admin.sock")
-    }
-}
-
-/// A started proxy.
-pub struct Running {
+/// A started pair of listeners.
+#[derive(Debug, Clone)]
+pub struct Listening {
+    pub info: ProxyInfo,
     pub http_addr: SocketAddr,
     pub https_addr: SocketAddr,
-    pub admin_socket: PathBuf,
-    pub store: Arc<Store>,
+}
+
+/// The proxy: one sealed store, its admin API and the listeners of every
+/// host group. Clones share it.
+#[derive(Clone)]
+pub struct Proxy {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    dir: PathBuf,
+    store: Arc<Store>,
+    client_tls: rustls::ClientConfig,
     stop: CancellationToken,
-    tasks: Vec<JoinHandle<()>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    listeners: RwLock<Vec<ProxyInfo>>,
 }
 
-impl Running {
-    /// Stops accepting connections and removes the admin socket.
-    pub async fn shutdown(self) {
-        self.stop.cancel();
-        for t in self.tasks {
-            let _ = t.await;
-        }
-        let _ = std::fs::remove_file(&self.admin_socket);
-    }
-
-    pub fn stop_token(&self) -> CancellationToken {
-        self.stop.clone()
+impl axum::extract::FromRef<Proxy> for Arc<Store> {
+    fn from_ref(p: &Proxy) -> Self {
+        p.inner.store.clone()
     }
 }
 
-/// Opens the state, prepares certificates and starts the listeners and
-/// the admin API.
-pub async fn start(cfg: Config) -> anyhow::Result<Running> {
-    state::create_private_dir(&cfg.dir)?;
-    std::fs::set_permissions(&cfg.dir, std::fs::Permissions::from_mode(0o700))
-        .with_context(|| format!("chmod {}", cfg.dir.display()))?;
-    let state_file = cfg.state_file();
-    // A new key is only made for new state: an existing state with a
-    // missing key file must not be silently replaced.
-    let master = seal::load_master_key(&cfg.seal_key_file, !state_file.exists())?;
-    let store = Store::open(&state_file, &master)?;
+/// Host group names end up in file names.
+fn valid_group(g: &str) -> bool {
+    !g.is_empty() && g.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
 
-    let ca = Arc::new(tls::Ca::from_pem(&cfg.ca_cert_pem, &cfg.ca_key_pem)?);
-    let mut names = vec![];
-    if !cfg.bind.is_unspecified() {
-        names.push(cfg.bind.to_string());
+impl Proxy {
+    /// Opens (or creates) the sealed state in `cfg.dir` and starts pruning
+    /// expired rules. No listener runs yet.
+    pub async fn open(cfg: StoreConfig) -> anyhow::Result<Self> {
+        state::create_private_dir(&cfg.dir)?;
+        std::fs::set_permissions(&cfg.dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod {}", cfg.dir.display()))?;
+        let state_file = cfg.dir.join("state.json");
+        // A new key is only made for new state: an existing state with a
+        // missing key file must not be silently replaced.
+        let master = seal::load_master_key(&cfg.seal_key_file, !state_file.exists())?;
+        let store = Store::open(&state_file, &master)?;
+        let client_tls = tls::upstream_client_config(cfg.upstream_roots.as_deref())?;
+        let stop = CancellationToken::new();
+        let prune = {
+            let (store, stop) = (store.clone(), stop.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+                    }
+                    match store.prune_expired() {
+                        Ok(0) => {}
+                        Ok(n) => tracing::info!("removed {n} expired rule(s)"),
+                        Err(e) => tracing::warn!("pruning expired rules: {e:#}"),
+                    }
+                }
+            })
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                dir: cfg.dir,
+                store,
+                client_tls,
+                stop,
+                tasks: Mutex::new(vec![prune]),
+                listeners: RwLock::default(),
+            }),
+        })
     }
-    for s in &cfg.sans {
-        if !names.contains(s) {
-            names.push(s.clone());
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.inner.store
+    }
+
+    /// A host group's listener certificate and key files.
+    pub fn cert_files(&self, hostgroup: &str) -> (PathBuf, PathBuf) {
+        (
+            self.inner.dir.join(format!("proxy-{hostgroup}.crt")),
+            self.inner.dir.join(format!("proxy-{hostgroup}.key")),
+        )
+    }
+
+    /// Starts a host group's HTTP and HTTPS listeners.
+    pub async fn listen(&self, cfg: ListenerConfig) -> anyhow::Result<Listening> {
+        let g = &cfg.hostgroup;
+        if !valid_group(g) {
+            bail!("invalid host group name {g:?}");
         }
-    }
-    if names.is_empty() {
-        names.push("localhost".into());
-    }
-    let proxy_ck = tls::proxy_cert(&ca, &cfg.dir, &names)?;
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls::server_config(proxy_ck, true)?);
-    let client_tls = tls::upstream_client_config(cfg.upstream_roots.as_deref())?;
-    let shared = Arc::new(server::Shared::new(
-        store.clone(),
-        cfg.mode,
-        egress::Egress::new(cfg.deny_cidrs.clone()),
-        tls::LeafCache::new(ca),
-        client_tls,
-    ));
-
-    let http = tokio::net::TcpListener::bind((cfg.bind, cfg.http_port))
-        .await
-        .with_context(|| format!("bind {}:{}", cfg.bind, cfg.http_port))?;
-    let https = tokio::net::TcpListener::bind((cfg.bind, cfg.https_port))
-        .await
-        .with_context(|| format!("bind {}:{}", cfg.bind, cfg.https_port))?;
-    let (http_addr, https_addr) = (http.local_addr()?, https.local_addr()?);
-
-    let sock = cfg.admin_socket();
-    let _ = std::fs::remove_file(&sock);
-    let admin = tokio::net::UnixListener::bind(&sock)
-        .with_context(|| format!("bind {}", sock.display()))?;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
-
-    let stop = CancellationToken::new();
-    let mut tasks = vec![];
-    tasks.push(tokio::spawn(server::serve_plain(
-        shared.clone(),
-        http,
-        stop.clone(),
-    )));
-    tasks.push(tokio::spawn(server::serve_tls(
-        shared.clone(),
-        https,
-        acceptor,
-        stop.clone(),
-    )));
-    {
-        let info = admin::ProxyInfo {
+        if self.listeners().iter().any(|l| l.hostgroup == *g) {
+            bail!("host group {g} already has a proxy");
+        }
+        let ca = Arc::new(tls::Ca::from_pem(&cfg.ca_cert_pem, &cfg.ca_key_pem)?);
+        let mut names = vec![];
+        if !cfg.bind.is_unspecified() {
+            names.push(cfg.bind.to_string());
+        }
+        for s in &cfg.sans {
+            if !names.contains(s) {
+                names.push(s.clone());
+            }
+        }
+        if names.is_empty() {
+            names.push("localhost".into());
+        }
+        let (crt, key) = self.cert_files(g);
+        let proxy_ck = tls::proxy_cert(&ca, &crt, &key, &names)?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(tls::server_config(proxy_ck, true)?);
+        let shared = Arc::new(server::Shared::new(
+            self.inner.store.clone(),
+            cfg.mode,
+            egress::Egress::new(cfg.deny_cidrs.clone()),
+            tls::LeafCache::new(ca),
+            self.inner.client_tls.clone(),
+            cfg.trace,
+        ));
+        let http = tokio::net::TcpListener::bind((cfg.bind, cfg.http_port))
+            .await
+            .with_context(|| format!("bind {}:{}", cfg.bind, cfg.http_port))?;
+        let https = tokio::net::TcpListener::bind((cfg.bind, cfg.https_port))
+            .await
+            .with_context(|| format!("bind {}:{}", cfg.bind, cfg.https_port))?;
+        let (http_addr, https_addr) = (http.local_addr()?, https.local_addr()?);
+        {
+            let stop = &self.inner.stop;
+            let mut tasks = self.inner.tasks.lock().unwrap();
+            tasks.push(tokio::spawn(server::serve_plain(
+                shared.clone(),
+                http,
+                stop.clone(),
+            )));
+            tasks.push(tokio::spawn(server::serve_tls(
+                shared,
+                https,
+                acceptor,
+                stop.clone(),
+            )));
+        }
+        let info = ProxyInfo {
             bind: cfg.bind.to_string(),
             http_port: http_addr.port(),
             https_port: https_addr.port(),
-            hostgroup: cfg.hostgroup.clone(),
+            hostgroup: g.clone(),
             mode: cfg.mode.as_str().to_string(),
         };
-        let (app, stop) = (admin::router(store.clone(), info), stop.clone());
-        tasks.push(tokio::spawn(async move {
-            if let Err(e) = axum::serve(admin, app)
-                .with_graceful_shutdown(stop.cancelled_owned())
-                .await
-            {
-                tracing::error!("admin API: {e}");
-            }
-        }));
+        self.inner.listeners.write().unwrap().push(info.clone());
+        tracing::info!(
+            "proxy for host group {g}: HTTP on {http_addr}, HTTPS on {https_addr}, mode {}",
+            cfg.mode.as_str()
+        );
+        Ok(Listening {
+            info,
+            http_addr,
+            https_addr,
+        })
     }
-    {
-        let (store, stop) = (store.clone(), stop.clone());
-        tasks.push(tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = stop.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(10)) => {}
-                }
-                match store.prune_expired() {
-                    Ok(0) => {}
-                    Ok(n) => tracing::info!("removed {n} expired rule(s)"),
-                    Err(e) => tracing::warn!("pruning expired rules: {e:#}"),
-                }
-            }
-        }));
+
+    /// Every listener pair, in the order they were started.
+    pub fn listeners(&self) -> Vec<ProxyInfo> {
+        self.inner.listeners.read().unwrap().clone()
     }
-    tracing::info!("mode {}", cfg.mode.as_str());
-    tracing::info!("HTTP listening on {http_addr}");
-    tracing::info!("HTTPS listening on {https_addr}");
-    tracing::info!("admin API on unix:{}", sock.display());
-    Ok(Running {
-        http_addr,
-        https_addr,
-        admin_socket: sock,
-        store,
-        stop,
-        tasks,
-    })
+
+    /// The admin API, `/proxy/v1/*`.
+    pub fn admin_router(&self) -> axum::Router {
+        admin::router(self.clone())
+    }
+
+    /// Also serves the admin API on a Unix socket (mode 0600) until
+    /// shutdown.
+    pub fn serve_admin_socket(&self, sock: &Path) -> anyhow::Result<()> {
+        let _ = std::fs::remove_file(sock);
+        let l = tokio::net::UnixListener::bind(sock)
+            .with_context(|| format!("bind {}", sock.display()))?;
+        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
+        let (app, stop) = (self.admin_router(), self.inner.stop.clone());
+        self.inner
+            .tasks
+            .lock()
+            .unwrap()
+            .push(tokio::spawn(async move {
+                if let Err(e) = axum::serve(l, app)
+                    .with_graceful_shutdown(stop.cancelled_owned())
+                    .await
+                {
+                    tracing::error!("proxy admin API: {e}");
+                }
+            }));
+        Ok(())
+    }
+
+    /// Stops every listener and the background tasks.
+    pub async fn shutdown(&self) {
+        self.inner.stop.cancel();
+        let tasks = std::mem::take(&mut *self.inner.tasks.lock().unwrap());
+        for t in tasks {
+            let _ = t.await;
+        }
+        self.inner.listeners.write().unwrap().clear();
+    }
 }

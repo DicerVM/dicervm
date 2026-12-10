@@ -30,7 +30,7 @@ pub struct Api {
 }
 
 pub fn router(api: Api) -> Router {
-    Router::new()
+    let r = Router::new()
         .route("/info", get(info))
         .route("/healthz", get(healthz).head(healthz))
         .route("/metrics", get(metrics))
@@ -69,9 +69,12 @@ pub fn router(api: Api) -> Router {
         .route("/vm/{host}/shell", get(proxy::shell))
         .route("/vm/{host}/forward", get(proxy::forward))
         .route("/vm/{host}/{*rest}", any(proxy::agent))
-        .route("/proxy/v1/{*rest}", any(egress::broker))
-        .layer(middleware::from_fn_with_state(api.clone(), auth))
-        .with_state(api)
+        .with_state(api.clone());
+    let r = match api.mgr.proxy() {
+        Some(p) => r.merge(p.admin_router()),
+        None => r.route("/proxy/v1/{*rest}", any(egress::not_configured)),
+    };
+    r.layer(middleware::from_fn_with_state(api, auth))
 }
 
 async fn auth(State(api): State<Api>, req: Request, next: Next) -> Response {

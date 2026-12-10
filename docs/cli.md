@@ -23,7 +23,7 @@ Status messages go to stderr through `tracing`, with a level (`INFO`,
 tokens) goes to stdout. `--log-level` takes a filter such as `debug` or
 `warn`; without it `DICER_LOG`, then `RUST_LOG`, is used, and the default
 shows the client's info messages and warnings from everything else.
-`dicer up` and `dicer proxy up` log with timestamps.
+`dicer up` logs with timestamps.
 
 ## VM references
 
@@ -54,9 +54,9 @@ Top level:
   certificates from it. These work on the daemon's state directory
   (`--state-dir`, default /var/lib/dicer) without contacting the daemon, so
   they need root. See docs/running.md.
-- `dicer proxy up --hostgroup G [--bind IP] ...`: run the egress proxy (as
-  root). `dicer proxy client|allow|rules|revoke|secret ...` manage its
-  clients, rules and secrets through the daemon. `dicer proxy oauth xai
+- `dicer proxy client|allow|rules|revoke|secret ...` manage the egress
+  proxy's clients, rules and secrets through the daemon, which runs the
+  proxy for host groups with `proxy:`. `dicer proxy oauth xai
   [--port 56121]` and `dicer proxy oauth github-app-user --client-id ID
   [--github-url URL]` log in on the host and print JSON to adopt with
   `secret create --type oauth-xai|github-app-user --value-file`; they do
@@ -294,6 +294,11 @@ uses before it is printed. Flags:
 - `--allow RULE` and `--drop RULE` (repeatable): egress rules, each a CIDR or
   address with an optional `:PORT` (see "Allow and drop rules" in
   running.md).
+- `--proxy` writes `proxy:` and `ca: {generate: true}`, so the daemon runs
+  the egress proxy for the group (docs/proxy.md); use it with `--net
+  isolated --drop 0.0.0.0/0`. `--proxy-bind ADDR[/PREFIX]`,
+  `--proxy-deny-cidr CIDR` (repeatable) and `--proxy-mode strict|audit` set
+  its fields.
 - `--tap-prefix P`: TAP device prefix (at most 14 characters).
 - `--image REF`: root filesystem image. The default is
   ghcr.io/dicervm/dicer-systemd:6.1-x86_64-latest, or the -aarch64- tag on
@@ -384,8 +389,9 @@ what it needs when it starts.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
 - `proxy client create --token T` sets the new client's token, so the API
-  token has to come from `--token-file` or the environment there. `proxy
-  up` keeps its files in `<state-dir>/proxy`.
+  token has to come from `--token-file` or the environment there. There is
+  no `proxy up`: the daemon runs the proxy (`proxy:` on a host group) and
+  keeps its files in `<state-dir>/proxy`.
 - The agent launchers hand the agent's login to the egress proxy instead
   of copying credential files into the VM; `--copy-credentials` copies
   them as slicer does. See docs/agents.md for the other differences.

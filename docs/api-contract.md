@@ -436,12 +436,16 @@ one WebSocket per TCP connection, and raw bytes travel in binary messages both w
 
 ## 12. Egress proxy admin `/proxy/v1/*`
 
-The daemon checks its own token, then passes the request (without the
-`Authorization` header) to the proxy's admin socket,
-`<state-dir>/proxy/admin.sock`, and streams the answer back. When the socket
-is missing or refuses connections the answer is 503
-`{"error":"proxy is not running"}`. Errors are `{"error": "..."}`. See
-docs/proxy.md.
+The daemon runs the proxy itself for host groups with a `proxy:` block
+(DicerVM extension) and serves these routes behind its usual token. When no
+group has a proxy, every route answers 503 `{"error":"proxy is not
+running: ..."}`. Clients, secrets and rules are shared by every group's
+proxy. Errors are `{"error": "..."}`. See docs/proxy.md.
+
+DicerVM extension: `GET /proxy/v1/info?hostgroup=G` answers 200 `{bind,
+http_port, https_port, hostgroup, mode}` for group G's proxy, 404 when G
+has none. Without `hostgroup` it returns the only proxy, or 400 when
+several groups have one.
 
 | Method & path | Status |
 |---|---|

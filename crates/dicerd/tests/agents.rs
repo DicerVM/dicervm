@@ -19,23 +19,34 @@ const REAL: &str = "REALSECRET";
 struct Env {
     dir: tempfile::TempDir,
     daemon: Child,
-    proxy: Option<Child>,
 }
 
 impl Drop for Env {
     fn drop(&mut self) {
-        for c in [Some(&mut self.daemon), self.proxy.as_mut()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
     }
+}
+
+/// A host group's config. With a proxy on `bind` (a loopback address, so
+/// no dummy interface is needed), free ports and no deny list, since the
+/// tests never reach out.
+fn group_yaml(name: &str, proxy_bind: Option<&str>) -> String {
+    let mut s = format!("    - name: {name}\n      count: 0\n      vcpu: 2\n      ram_gb: 2\n");
+    if let Some(b) = proxy_bind {
+        s.push_str(&format!(
+            "      proxy: {{bind: {b}, http_port: 0, https_port: 0, deny_cidrs: []}}\n"
+        ));
+    }
+    s
 }
 
 impl Env {
     fn start(with_proxy: bool) -> Self {
+        Self::start_groups(&group_yaml("sbox", with_proxy.then_some("127.0.0.1")))
+    }
+
+    fn start_groups(groups: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path();
         for d in ["guest", "host", "state"] {
@@ -46,7 +57,7 @@ impl Env {
         std::fs::write(
             &cfg,
             format!(
-                "config:\n  host_groups:\n    - name: sbox\n      count: 0\n      vcpu: 2\n      ram_gb: 2\n  api:\n    socket: {}\n",
+                "config:\n  host_groups:\n{groups}  api:\n    socket: {}\n",
                 sock.display()
             ),
         )
@@ -70,55 +81,29 @@ impl Env {
             .stderr(log)
             .spawn()
             .unwrap();
-        let mut e = Env {
-            dir,
-            daemon,
-            proxy: None,
-        };
+        let e = Env { dir, daemon };
         let deadline = Instant::now() + Duration::from_secs(30);
         while !e.cmd(&["info"]).status.success() {
-            assert!(Instant::now() < deadline, "daemon did not start");
+            assert!(
+                Instant::now() < deadline,
+                "daemon did not start: {}",
+                std::fs::read_to_string(e.path().join("daemon.log")).unwrap_or_default()
+            );
             std::thread::sleep(Duration::from_millis(100));
         }
-        if with_proxy {
-            let state = e.path().join("state");
-            let st = Command::new(BIN)
-                .args(["ca", "init", "--hostgroup", "sbox", "--state-dir"])
-                .arg(&state)
-                .stdout(Stdio::null())
-                .status()
-                .unwrap();
-            assert!(st.success());
-            let log = std::fs::File::create(e.path().join("proxy.log")).unwrap();
-            e.proxy = Some(
-                Command::new(BIN)
-                    .args([
-                        "proxy",
-                        "up",
-                        "--hostgroup",
-                        "sbox",
-                        "--bind",
-                        "127.0.0.1",
-                        "--http-port",
-                        "0",
-                        "--https-port",
-                        "0",
-                        "--state-dir",
-                    ])
-                    .arg(&state)
-                    .stdin(Stdio::null())
-                    .stdout(log.try_clone().unwrap())
-                    .stderr(log)
-                    .spawn()
-                    .unwrap(),
-            );
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !e.cmd(&["proxy", "client", "list"]).status.success() {
-                assert!(Instant::now() < deadline, "proxy did not start");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
         e
+    }
+
+    /// A raw GET on the API socket: status and JSON body.
+    fn api_get(&self, path: &str) -> (u16, Value) {
+        use std::io::{Read, Write};
+        let mut s = std::os::unix::net::UnixStream::connect(self.path().join("api.sock")).unwrap();
+        write!(s, "GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        let status = out.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = out.split_once("\r\n\r\n").map(|x| x.1).unwrap_or("");
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
     fn path(&self) -> &Path {
@@ -445,6 +430,62 @@ fn claude_workspace_copy_with_rm() {
 }
 
 #[test]
+fn managed_proxies_for_two_host_groups() {
+    let e = Env::start_groups(&format!(
+        "{}{}{}",
+        group_yaml("ga", Some("127.0.0.1")),
+        group_yaml("gb", Some("127.0.0.2")),
+        group_yaml("plain", None)
+    ));
+    // Both groups got a CA for their proxy.
+    for g in ["ga", "gb"] {
+        assert!(e.path().join(format!("state/ca/{g}/ca.crt")).is_file());
+        assert!(
+            e.path()
+                .join(format!("state/proxy/proxy-{g}.crt"))
+                .is_file()
+        );
+    }
+    let (s, v) = e.api_get("/proxy/v1/info");
+    assert_eq!(s, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("ga, gb"), "{v}");
+    let (s, v) = e.api_get("/proxy/v1/info?hostgroup=gb");
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["bind"], "127.0.0.2");
+    assert_eq!(v["hostgroup"], "gb");
+    assert_eq!(v["mode"], "strict");
+    assert!(v["https_port"].as_u64().unwrap() > 0);
+    assert_eq!(e.api_get("/proxy/v1/info?hostgroup=plain").0, 404);
+    assert_eq!(e.api_get("/proxy/v1/nothing").0, 404);
+
+    // One store behind both.
+    let token = e.ok(&["proxy", "client", "create", "web-1"]).0;
+    assert!(!token.trim().is_empty());
+    e.ok(&["proxy", "allow", "web-1", "--host", "example.com"]);
+    let rules = e.json(&["proxy", "rules", "web-1", "--json"]);
+    assert_eq!(rules[0]["host"], "example.com");
+
+    // The launcher asks for its VM's group.
+    e.write_host(
+        ".config/dicer/logins/codex/auth.json",
+        &codex_login(),
+        0o600,
+    );
+    let (out, err) = e.ok(&["codex", "--hostgroup", "gb", "--no-install", "-n", "c2"]);
+    assert!(out.contains("Provisioned VM: gb-"), "{out}\n{err}");
+    let out = e.cmd(&["codex", "--hostgroup", "plain", "--no-install"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("host group plain has no egress proxy; add `proxy:` to it"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let clients = e.json(&["proxy", "client", "list", "--json"]);
+    assert_eq!(clients.as_array().unwrap().len(), 2, "{clients}");
+}
+
+#[test]
 fn copy_credentials_without_proxy() {
     let e = Env::start(false);
     e.write_host(
@@ -459,7 +500,8 @@ fn copy_credentials_without_proxy() {
     let out = e.cmd(&["codex", "--no-install"]);
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("egress proxy is not running"),
+        String::from_utf8_lossy(&out.stderr)
+            .contains("host group sbox has no egress proxy; add `proxy:` to it"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

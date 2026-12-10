@@ -152,12 +152,16 @@ pub fn server_config(ck: Arc<CertifiedKey>, alpn: bool) -> anyhow::Result<Arc<Se
     Ok(Arc::new(cfg))
 }
 
-/// Loads `proxy.crt`/`proxy.key` from `dir`, or issues new ones when they
-/// are missing, were not issued by `ca`, lack one of `names`, or expire
+/// Loads the listener certificate and key from `crt` and `key`, or issues
+/// new ones when they are missing, were not issued by `ca`, lack one of `names`, or expire
 /// within 7 days.
-pub fn proxy_cert(ca: &Ca, dir: &Path, names: &[String]) -> anyhow::Result<Arc<CertifiedKey>> {
-    let (crt, key) = (dir.join("proxy.crt"), dir.join("proxy.key"));
-    if let (Ok(c), Ok(k)) = (std::fs::read_to_string(&crt), std::fs::read_to_string(&key))
+pub fn proxy_cert(
+    ca: &Ca,
+    crt: &Path,
+    key: &Path,
+    names: &[String],
+) -> anyhow::Result<Arc<CertifiedKey>> {
+    if let (Ok(c), Ok(k)) = (std::fs::read_to_string(crt), std::fs::read_to_string(key))
         && cert_still_good(ca, &c, names)
         && let Ok(kp) = KeyPair::from_pem(&k)
     {
@@ -167,9 +171,9 @@ pub fn proxy_cert(ca: &Ca, dir: &Path, names: &[String]) -> anyhow::Result<Arc<C
     let (c, k) = ca.issue(names, PROXY_CERT_DAYS)?;
     let mut chain = pem("CERTIFICATE", &c);
     chain.push_str(&ca.cert_pem);
-    crate::state::write_atomic(&key, pem("PRIVATE KEY", &k).as_bytes())?;
-    crate::state::write_atomic(&crt, chain.as_bytes())?;
-    std::fs::set_permissions(&crt, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+    crate::state::write_atomic(key, pem("PRIVATE KEY", &k).as_bytes())?;
+    crate::state::write_atomic(crt, chain.as_bytes())?;
+    std::fs::set_permissions(crt, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
     tracing::info!(
         "issued proxy certificate for {} in {}",
         names.join(", "),
@@ -304,17 +308,18 @@ mod tests {
     fn proxy_cert_reused_until_names_change() {
         let d = tempfile::tempdir().unwrap();
         let ca = test_ca();
+        let (crt, key) = (d.path().join("p.crt"), d.path().join("p.key"));
         let names = vec!["192.168.222.1".to_string(), "proxy.local".to_string()];
-        let a = proxy_cert(&ca, d.path(), &names).unwrap();
-        let b = proxy_cert(&ca, d.path(), &names).unwrap();
+        let a = proxy_cert(&ca, &crt, &key, &names).unwrap();
+        let b = proxy_cert(&ca, &crt, &key, &names).unwrap();
         assert_eq!(a.cert[0], b.cert[0]);
-        let c = proxy_cert(&ca, d.path(), &names[..1]).unwrap();
+        let c = proxy_cert(&ca, &crt, &key, &names[..1]).unwrap();
         assert_eq!(a.cert[0], c.cert[0]);
         let more = vec!["10.0.0.1".to_string()];
-        let e = proxy_cert(&ca, d.path(), &more).unwrap();
+        let e = proxy_cert(&ca, &crt, &key, &more).unwrap();
         assert_ne!(a.cert[0], e.cert[0]);
         // Another CA: reissued.
-        let f = proxy_cert(&test_ca(), d.path(), &more).unwrap();
+        let f = proxy_cert(&test_ca(), &crt, &key, &more).unwrap();
         assert_ne!(e.cert[0], f.cert[0]);
     }
 

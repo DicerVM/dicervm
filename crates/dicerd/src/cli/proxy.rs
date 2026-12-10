@@ -1,5 +1,6 @@
-//! `dicer proxy`: run the egress proxy (`up`) and manage its clients,
-//! secrets and allow rules through the daemon's `/proxy/v1` API.
+//! `dicer proxy`: manage the egress proxy's clients, secrets and allow
+//! rules through the daemon's `/proxy/v1` API. The daemon runs the proxy
+//! for host groups with a `proxy:` block.
 
 use super::{
     client::{Client, seg},
@@ -7,8 +8,6 @@ use super::{
 };
 use anyhow::{Context, bail};
 use clap::{Args, Subcommand};
-use dicer_proxy::{Mode, netdev::Bind};
-use dicerd::ca::{Ca, ca_dir};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -16,8 +15,6 @@ use std::path::PathBuf;
 
 #[derive(Subcommand)]
 pub enum ProxyCmd {
-    /// Run the egress proxy (as root, next to the daemon).
-    Up(UpArgs),
     /// Manage proxy clients (one per VM or workload).
     #[command(subcommand)]
     Client(ClientCmd),
@@ -72,42 +69,6 @@ pub struct GithubAppUserArgs {
     /// OAuth scope (GitHub Apps normally use none).
     #[arg(long)]
     pub scope: Option<String>,
-}
-
-#[derive(Args)]
-pub struct UpArgs {
-    /// Host group whose CA issues the proxy's certificates
-    /// (<state-dir>/ca/<group>/ca.{crt,key}).
-    #[arg(long, short = 'g')]
-    pub hostgroup: String,
-    /// Address to listen on, or ADDRESS/PREFIX. An address no interface has
-    /// is added to a dummy interface named after it.
-    #[arg(long, default_value = "192.168.222.1")]
-    pub bind: Bind,
-    /// Destination range the proxy never connects to (repeatable).
-    #[arg(long = "deny-cidr", value_name = "CIDR")]
-    pub deny_cidr: Vec<ipnet::IpNet>,
-    /// strict: refuse unknown CONNECTs at once; audit: log the first
-    /// request of unknown HTTPS destinations, then refuse it.
-    #[arg(long, default_value = "strict")]
-    pub mode: Mode,
-    /// Log every stage of each connection.
-    #[arg(long)]
-    pub trace: bool,
-    #[arg(long, default_value_t = 3128)]
-    pub http_port: u16,
-    #[arg(long, default_value_t = 3129)]
-    pub https_port: u16,
-    /// The daemon's state directory; proxy state goes in its proxy/.
-    #[arg(long, default_value = "/var/lib/dicer")]
-    pub state_dir: PathBuf,
-    /// Master key for the sealed state (created 0600 when missing).
-    /// Default: <state-dir>/proxy/mk.
-    #[arg(long)]
-    pub seal_key_file: Option<PathBuf>,
-    /// Extra DNS name or IP for the proxy's TLS certificate (repeatable).
-    #[arg(long)]
-    pub san: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -287,7 +248,7 @@ async fn send_json(
 
 pub async fn run(c: &Client, cmd: ProxyCmd) -> anyhow::Result<i32> {
     match cmd {
-        ProxyCmd::Up(_) | ProxyCmd::Oauth(_) => unreachable!("handled before connecting"),
+        ProxyCmd::Oauth(_) => unreachable!("handled before connecting"),
         ProxyCmd::Client(ClientCmd::Create { name, token }) => {
             let mut body = json!({ "name": name });
             if let Some(t) = token {
@@ -524,63 +485,5 @@ pub async fn oauth(cmd: OauthCmd) -> anyhow::Result<i32> {
     };
     tracing::info!("Logged in; JSON on stdout is for `dicer proxy secret create --value-file`");
     print_json(&out)?;
-    Ok(0)
-}
-
-/// `dicer proxy up`: runs until SIGINT or SIGTERM.
-pub async fn up(a: UpArgs) -> anyhow::Result<i32> {
-    let filter = if a.trace {
-        "info,dicer_proxy=debug"
-    } else {
-        "info"
-    };
-    let filter = std::env::var("DICER_LOG").unwrap_or_else(|_| filter.into());
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
-        )
-        .with_target(false)
-        .try_init();
-    if a.hostgroup.is_empty()
-        || !a
-            .hostgroup
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-    {
-        bail!("invalid host group name {:?}", a.hostgroup);
-    }
-    let dir = ca_dir(&a.state_dir, &a.hostgroup);
-    let ca = Ca::load(&dir)?.with_context(|| {
-        format!(
-            "no CA for host group {g} in {d}; run `dicer ca init --hostgroup {g}` (with the same --state-dir) or start the daemon with `ca: {{generate: true}}`",
-            g = a.hostgroup,
-            d = dir.display()
-        )
-    })?;
-    dicer_proxy::netdev::ensure_bind(a.bind).await?;
-    let proxy_dir = a.state_dir.join("proxy");
-    let running = dicer_proxy::start(dicer_proxy::Config {
-        seal_key_file: a.seal_key_file.unwrap_or_else(|| proxy_dir.join("mk")),
-        dir: proxy_dir,
-        ca_cert_pem: ca.cert_pem,
-        ca_key_pem: ca.key_pem,
-        bind: a.bind.ip,
-        http_port: a.http_port,
-        https_port: a.https_port,
-        sans: a.san,
-        deny_cidrs: a.deny_cidr,
-        mode: a.mode,
-        hostgroup: a.hostgroup.clone(),
-        upstream_roots: None,
-    })
-    .await?;
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
-    tracing::info!("shutting down");
-    running.shutdown().await;
     Ok(0)
 }

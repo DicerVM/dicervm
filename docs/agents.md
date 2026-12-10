@@ -144,27 +144,22 @@ Add rules with `dicer proxy allow HOSTNAME --host ...`
 for package registries and the like. `dicer vm delete` does not remove the
 client; `dicer proxy client delete HOSTNAME` does.
 
-The launcher needs a running proxy for the VM's host group, and the group
-needs its CA:
+The VM's host group needs a proxy, which the daemon runs (docs/proxy.md):
 
 ```yaml
 config:
   host_groups:
     - name: agents
       count: 0
-      ca:
-        generate: true
       network:
         mode: isolated
         drop: ["0.0.0.0/0"]
-        allow: ["192.168.222.1:3128", "192.168.222.1:3129"]
+      proxy:
+        bind: 192.168.222.1
 ```
 
-```sh
-sudo dicer proxy up --hostgroup agents --bind 192.168.222.1
-```
-
-The launcher reads the proxy's address from `GET /proxy/v1/info` and runs
+The launcher reads the proxy's address from `GET
+/proxy/v1/info?hostgroup=G` and runs
 `dicer-agent proxy install` in the guest with the client's token. In bridge
 mode the token stays out of the VM just the same, but the VM could bypass
 the proxy by removing the helper; isolated mode prevents that. The session

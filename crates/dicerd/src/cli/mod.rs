@@ -59,7 +59,7 @@ pub enum Command {
     /// Push a git worktree into a VM and pull its commits back.
     #[command(subcommand, visible_alias = "wt")]
     Worktree(wt::WtCmd),
-    /// Egress proxy: run it, and manage its clients, secrets and rules.
+    /// Egress proxy: manage its clients, secrets and rules.
     #[command(subcommand)]
     Proxy(proxy::ProxyCmd),
     /// Run Claude Code in a VM: provision one, copy a directory in, or reattach.
@@ -169,11 +169,6 @@ pub enum VmCmd {
 }
 
 /// Run a client command and return the process exit code.
-/// Long-running commands that set up their own (timestamped) logging.
-pub fn is_service(cmd: &Command) -> bool {
-    matches!(cmd, Command::Proxy(proxy::ProxyCmd::Up(_)))
-}
-
 pub fn run(conn: ConnArgs, cmd: Command) -> i32 {
     // Exit quietly when stdout is a closed pipe (`dicer ls | head`).
     // SAFETY: restoring the default disposition installs no handler.
@@ -223,7 +218,6 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Service(a) => return service::run(&a),
         Command::Image(a) => return image::run(a).await,
         Command::Disk(a) => return disk::run(&conn, a).await,
-        Command::Proxy(proxy::ProxyCmd::Up(a)) => return proxy::up(a).await,
         Command::Proxy(proxy::ProxyCmd::Oauth(a)) => return proxy::oauth(a).await,
         // `--token` here is the new client's token, not the API token.
         Command::Proxy(proxy::ProxyCmd::Client(proxy::ClientCmd::Create { name, .. })) => {
