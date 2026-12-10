@@ -1,7 +1,8 @@
 # DicerVM
 
-DicerVM manages Firecracker microVMs on Linux. Its HTTP API follows the
-SlicerVM API, so the SlicerVM Go and TypeScript SDKs can be used as clients.
+DicerVM is an open-source replacement for the SlicerVM daemon. It manages
+Firecracker microVMs on Linux and serves the same HTTP API, so the SlicerVM Go
+and TypeScript SDKs work with it unchanged.
 VM root filesystems are OCI images, stored with containerd's devmapper
 snapshotter.
 
