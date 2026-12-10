@@ -52,6 +52,10 @@ pub struct NodeRecord {
     /// Guest fix-ups for forked VMs (the agent applies them once).
     #[serde(default)]
     pub fixups: Vec<String>,
+    /// Memory fork whose guest identity has not been finalised yet; its
+    /// network is quarantined until then.
+    #[serde(default)]
+    pub finalisation_pending: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

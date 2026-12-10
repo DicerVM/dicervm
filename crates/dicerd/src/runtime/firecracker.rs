@@ -1,7 +1,7 @@
 //! The `firecracker` runtime: containerd devmapper root disks, TAP networking
 //! and Firecracker VMMs.
 
-use super::{AgentIo, BootProvider, DiskSource, Instance, LaunchSpec, Runtime};
+use super::{AgentIo, BootProvider, DiskSource, Instance, LaunchSpec, LiveCommitError, Runtime};
 use crate::config::{Config, HostGroupConfig, Paths};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -148,6 +148,12 @@ impl Instance for FcInstance {
     async fn snapshot(&self, snapshot: &Path, memory: &Path) -> anyhow::Result<()> {
         self.machine.snapshot(snapshot, memory).await
     }
+    fn root_disk(&self) -> anyhow::Result<PathBuf> {
+        self.machine.root_disk()
+    }
+    async fn swap_root_disk(&self, device: &Path) -> anyhow::Result<()> {
+        self.machine.swap_root_disk(device).await
+    }
     async fn request_stop(&self) -> anyhow::Result<()> {
         // A guest reboot makes Firecracker exit (reboot=k). Ask systemd via the
         // agent first; fall back to Ctrl-Alt-Del (x86_64 only).
@@ -275,6 +281,9 @@ impl Runtime for FirecrackerRuntime {
                     .net
                     .create_vm_iface(net, &tap, &spec.hostname, lease)
                     .await?;
+                if spec.quarantine {
+                    self.net.set_vm_iface_up(&iface, false).await?;
+                }
                 let mac = iface.mac;
                 let netns = iface.netns_path();
                 self.ifaces
@@ -364,6 +373,60 @@ impl Runtime for FirecrackerRuntime {
     async fn remove_commit(&self, commit_id: &str) -> anyhow::Result<()> {
         self.images.remove_commit(commit_id).await
     }
+
+    /// The VM is paused, so nothing writes to its disk. Committing the active
+    /// devmapper snapshot turns that thin device into the commit: containerd
+    /// suspends/resumes it (flushing in-flight I/O) and deactivates it with a
+    /// deferred remove, so the open Firecracker file descriptor keeps working
+    /// but must not be written to again. A new active snapshot on top of the
+    /// commit (same content, new thin device) is prepared under the VM's disk
+    /// key and the paused VM's drive is re-pointed at it before it resumes.
+    async fn commit_live_disk(
+        &self,
+        hostname: &str,
+        commit_id: &str,
+        inst: &dyn Instance,
+    ) -> Result<(), LiveCommitError> {
+        let before = |error: anyhow::Error| LiveCommitError {
+            committed: false,
+            error,
+        };
+        let after = |error: anyhow::Error| LiveCommitError {
+            committed: true,
+            error,
+        };
+        let device = inst.root_disk().map_err(before)?;
+        // Firecracker writes through the host page cache of the device.
+        flush_block_device(&device)
+            .with_context(|| format!("flush {}", device.display()))
+            .map_err(before)?;
+        self.images
+            .commit_root_disk(hostname, commit_id)
+            .await
+            .map_err(before)?;
+        let disk = self
+            .images
+            .prepare_from_commit(commit_id, hostname)
+            .await
+            .map_err(after)?;
+        inst.swap_root_disk(&disk.device).await.map_err(after)?;
+        Ok(())
+    }
+
+    async fn set_quarantine(&self, hostname: &str, quarantined: bool) -> anyhow::Result<()> {
+        let iface = self.ifaces.lock().await.get(hostname).cloned();
+        match iface {
+            Some(i) => self.net.set_vm_iface_up(&i, !quarantined).await,
+            None => Ok(()),
+        }
+    }
+}
+
+/// `fsync` a block device: writes its dirty page-cache pages to the device.
+fn flush_block_device(dev: &Path) -> anyhow::Result<()> {
+    let f = std::fs::OpenOptions::new().read(true).open(dev)?;
+    f.sync_all()?;
+    Ok(())
 }
 
 #[cfg(test)]
