@@ -38,3 +38,7 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 strip = true
+
+[patch.crates-io]
+# Generated Firecracker client committed in-tree (no Node.js at build time).
+fc-api = { path = "vendor/fc-api" }

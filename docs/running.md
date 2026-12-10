@@ -9,8 +9,9 @@ Set up the thin pool and the containerd config once:
 sudo scripts/setup-devmapper.sh --install --restart
 ```
 
-Building needs protoc (for the containerd gRPC bindings) and Node.js with
-npx (the firecracker crate converts the Firecracker API spec at build time).
+Building needs protoc (for the containerd gRPC bindings). The Firecracker API
+client is generated code committed under vendor/fc-api;
+scripts/regen-fc-api.sh regenerates it (that script needs Node.js).
 
 Build and start the daemon with the example config, which defines one host
 group called sbox using the dicer-systemd image:
