@@ -14,7 +14,7 @@
 //! ```
 
 use anyhow::{Context, bail};
-use dicer_net::{NetworkConfig, NetworkSpec};
+use dicer_net::{NetRule, NetworkConfig, NetworkSpec};
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
@@ -164,8 +164,113 @@ pub struct HostGroupConfig {
     /// CA certificates the group's VMs trust.
     #[serde(default)]
     pub ca: crate::ca::CaConfig,
+    /// The egress proxy for the group's VMs, run by the daemon (DicerVM
+    /// extension). `proxy: {}` or `proxy: true` uses the defaults.
+    #[serde(default, deserialize_with = "proxy_setting")]
+    pub proxy: Option<ProxyConfig>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
+}
+
+/// The `proxy:` block of a host group.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Listen address, or ADDRESS/PREFIX. An address no interface has is
+    /// put on a dummy interface while the daemon runs.
+    pub bind: String,
+    /// `strict` or `audit`.
+    pub mode: String,
+    /// Ranges the proxy never connects to. Unset: [`dicer_proxy::egress::DEFAULT_DENY`]
+    /// plus the subnets of the host's own addresses.
+    pub deny_cidrs: Option<Vec<String>>,
+    /// 0 picks a free port.
+    pub http_port: u16,
+    pub https_port: u16,
+    /// Log every stage of each connection.
+    pub trace: bool,
+    /// Extra names or addresses for the listener certificate.
+    pub sans: Vec<String>,
+}
+
+pub const DEFAULT_PROXY_BIND: &str = "192.168.222.1";
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            bind: DEFAULT_PROXY_BIND.into(),
+            mode: "strict".into(),
+            deny_cidrs: None,
+            http_port: 3128,
+            https_port: 3129,
+            trace: false,
+            sans: vec![],
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn bind(&self) -> anyhow::Result<dicer_proxy::netdev::Bind> {
+        let b: dicer_proxy::netdev::Bind = self
+            .bind
+            .trim()
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!(e))?;
+        if b.ip.is_unspecified() {
+            bail!("bind {:?}: give the address VMs connect to", self.bind);
+        }
+        if !b.ip.is_ipv4() {
+            bail!("bind {:?}: only IPv4 addresses are supported", self.bind);
+        }
+        Ok(b)
+    }
+
+    pub fn mode(&self) -> anyhow::Result<dicer_proxy::Mode> {
+        self.mode
+            .trim()
+            .parse()
+            .map_err(|e: String| anyhow::anyhow!(e))
+    }
+
+    /// The configured deny list; `None` means the default.
+    pub fn deny_cidrs(&self) -> anyhow::Result<Option<Vec<ipnet::IpNet>>> {
+        let Some(list) = &self.deny_cidrs else {
+            return Ok(None);
+        };
+        list.iter()
+            .map(|s| {
+                let s = s.trim();
+                s.parse::<ipnet::IpNet>()
+                    .map(|n| n.trunc())
+                    .or_else(|_| s.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| anyhow::anyhow!("deny_cidrs: bad CIDR {s:?}"))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        self.bind()?;
+        self.mode()?;
+        self.deny_cidrs()?;
+        if self.http_port != 0 && self.http_port == self.https_port {
+            bail!("http_port and https_port are both {}", self.http_port);
+        }
+        Ok(())
+    }
+}
+
+/// `proxy:` as a block, `true`/`false`, or empty.
+fn proxy_setting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ProxyConfig>, D::Error> {
+    use serde::de::Error;
+    use serde_norway::Value;
+    match Value::deserialize(d)? {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(ProxyConfig::default())),
+        v => serde_norway::from_value(v)
+            .map(Some)
+            .map_err(|e| D::Error::custom(format!("proxy: {e}"))),
+    }
 }
 
 fn one() -> u32 {
@@ -191,11 +296,53 @@ impl HostGroupConfig {
     }
 
     pub fn network_spec(&self) -> anyhow::Result<NetworkSpec> {
-        Ok(NetworkSpec::from_config(
-            &self.name,
-            &self.network,
-            &self.dns_servers,
-        )?)
+        let mut spec = NetworkSpec::from_config(&self.name, &self.network, &self.dns_servers)?;
+        self.add_proxy_allow(&mut spec);
+        Ok(spec)
+    }
+
+    /// The proxy's ports as `allow` entries.
+    pub fn proxy_allow(&self) -> Vec<NetRule> {
+        let Some(p) = &self.proxy else {
+            return vec![];
+        };
+        let Ok(b) = p.bind() else {
+            return vec![];
+        };
+        let std::net::IpAddr::V4(ip) = b.ip else {
+            return vec![];
+        };
+        [p.http_port, p.https_port]
+            .into_iter()
+            .filter(|port| *port != 0)
+            .map(|port| NetRule {
+                net: ip.into(),
+                port: Some(port),
+            })
+            .collect()
+    }
+
+    /// Lets the group's VMs reach its proxy when the `allow`/`drop` lists
+    /// would keep them out: when there is an `allow` list, or a `drop`
+    /// entry for every address. Without either, nothing is dropped (and an
+    /// `allow` entry would drop the rest), so the lists are left alone.
+    pub fn add_proxy_allow(&self, spec: &mut NetworkSpec) {
+        if spec.mode == dicer_net::Mode::Macvtap {
+            return;
+        }
+        let restricted = !spec.allow.is_empty()
+            || spec
+                .drop
+                .iter()
+                .any(|r| r.net.prefix_len() == 0 && r.port.is_none());
+        if !restricted {
+            return;
+        }
+        for r in self.proxy_allow() {
+            if !spec.allow.contains(&r) {
+                spec.allow.push(r);
+            }
+        }
     }
 
     pub fn userdata(&self) -> anyhow::Result<String> {
@@ -216,9 +363,25 @@ impl Config {
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let file: File = serde_norway::from_str(text).context("parse config")?;
-        let cfg = file.config;
+        let mut cfg = file.config;
         cfg.validate()?;
+        for g in &mut cfg.host_groups {
+            if g.proxy.is_some() && !g.ca.generate {
+                tracing::info!(
+                    "config: host group {}: proxy needs the group CA; enabling ca.generate",
+                    g.name
+                );
+                g.ca.generate = true;
+            }
+        }
         Ok(cfg)
+    }
+
+    /// Host groups with a `proxy:` block.
+    pub fn proxy_groups(&self) -> impl Iterator<Item = (&HostGroupConfig, &ProxyConfig)> {
+        self.host_groups
+            .iter()
+            .filter_map(|g| g.proxy.as_ref().map(|p| (g, p)))
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -235,6 +398,7 @@ impl Config {
             t.parse().context("shutdown_timeout")?;
         }
         let mut seen = std::collections::HashSet::new();
+        let mut binds: Vec<(&String, std::net::IpAddr)> = vec![];
         for g in &self.host_groups {
             if g.name.is_empty()
                 || !g
@@ -262,6 +426,18 @@ impl Config {
                     g.name,
                     g.storage
                 );
+            }
+            if let Some(p) = &g.proxy {
+                p.validate()
+                    .with_context(|| format!("host group {}: proxy", g.name))?;
+                let ip = p.bind()?.ip;
+                if let Some((other, _)) = binds.iter().find(|(_, b)| *b == ip) {
+                    bail!(
+                        "host groups {other} and {} both have proxy.bind {ip}; each group's proxy needs its own address",
+                        g.name
+                    );
+                }
+                binds.push((&g.name, ip));
             }
             g.network_spec()
                 .with_context(|| format!("host group {}", g.name))?;
@@ -376,6 +552,121 @@ config:
         assert_eq!(cfg.host_groups[0].vcpu, 2);
         assert!(cfg.unknown.contains_key("pci"));
         assert!(Config::parse("config:\n  hypervisor: qemu\n").is_err());
+    }
+
+    fn group(extra: &str) -> anyhow::Result<HostGroupConfig> {
+        Config::parse(&format!(
+            "config:\n  host_groups:\n    - name: sbox\n{extra}"
+        ))
+        .map(|c| c.host_groups[0].clone())
+    }
+
+    #[test]
+    fn proxy_block() {
+        let g = group("      proxy: {}\n").unwrap();
+        assert_eq!(g.proxy, Some(ProxyConfig::default()));
+        // The proxy needs the group CA.
+        assert!(g.ca.generate);
+        let g = group("      proxy: true\n").unwrap();
+        assert_eq!(g.proxy, Some(ProxyConfig::default()));
+        let g = group("      proxy: false\n").unwrap();
+        assert_eq!(g.proxy, None);
+        assert!(!g.ca.generate);
+        assert_eq!(group("      proxy:\n").unwrap().proxy, None);
+
+        let g = group(
+            "      ca: {files: [/etc/ssl/x.pem]}\n      proxy:\n        bind: 192.168.230.1/24\n        mode: audit\n        deny_cidrs: [10.0.0.0/8, 1.2.3.4]\n        http_port: 8080\n        https_port: 8443\n        trace: true\n",
+        )
+        .unwrap();
+        assert!(g.ca.generate);
+        assert_eq!(g.ca.files, vec!["/etc/ssl/x.pem"]);
+        let p = g.proxy.unwrap();
+        assert_eq!(p.bind().unwrap().prefix, Some(24));
+        assert_eq!(p.mode().unwrap(), dicer_proxy::Mode::Audit);
+        assert_eq!(
+            p.deny_cidrs().unwrap().unwrap(),
+            vec![
+                "10.0.0.0/8".parse::<ipnet::IpNet>().unwrap(),
+                "1.2.3.4/32".parse().unwrap()
+            ]
+        );
+        assert!(p.trace);
+        // An empty list denies nothing; unset means the default.
+        let g = group("      proxy: {deny_cidrs: []}\n").unwrap();
+        assert_eq!(g.proxy.unwrap().deny_cidrs().unwrap(), Some(vec![]));
+
+        for bad in [
+            "      proxy: {mode: lax}\n",
+            "      proxy: {bind: 0.0.0.0}\n",
+            "      proxy: {bind: nope}\n",
+            "      proxy: {bind: '::1'}\n",
+            "      proxy: {deny_cidrs: [nope]}\n",
+            "      proxy: {http_port: 3129}\n",
+            "      proxy: {bnd: 1.2.3.4}\n",
+            "      proxy: 3\n",
+        ] {
+            assert!(group(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn proxy_allow_entries() {
+        let allow = |extra: &str| -> Vec<String> {
+            group(extra)
+                .unwrap()
+                .network_spec()
+                .unwrap()
+                .allow
+                .iter()
+                .map(|r| r.to_string())
+                .collect()
+        };
+        let both = vec!["192.168.222.1/32:3128", "192.168.222.1/32:3129"];
+        // Everything dropped: the proxy's ports are let through.
+        assert_eq!(
+            allow("      network: {mode: isolated, drop: [0.0.0.0/0]}\n      proxy: {}\n"),
+            both
+        );
+        // An allow list gets them added; an explicit entry is not repeated.
+        assert_eq!(
+            allow(
+                "      network: {mode: isolated, allow: [192.168.222.1:3128, 1.1.1.1]}\n      proxy: {}\n"
+            ),
+            vec![
+                "192.168.222.1/32:3128",
+                "1.1.1.1/32",
+                "192.168.222.1/32:3129"
+            ]
+        );
+        // Nothing restricted: adding allow entries would drop the rest.
+        assert!(allow("      network: {mode: isolated}\n      proxy: {}\n").is_empty());
+        assert!(allow("      network: {drop: [10.0.0.0/8]}\n      proxy: {}\n").is_empty());
+        // Without a proxy nothing changes.
+        assert!(allow("      network: {mode: isolated, drop: [0.0.0.0/0]}\n").is_empty());
+        // Custom address and ports; port 0 (any free port) gets no entry.
+        assert_eq!(
+            allow(
+                "      network: {drop: [0.0.0.0/0]}\n      proxy: {bind: 10.9.0.1/24, http_port: 0, https_port: 4443}\n"
+            ),
+            vec!["10.9.0.1/32:4443"]
+        );
+    }
+
+    #[test]
+    fn proxy_binds_differ_per_group() {
+        let two = |a: &str, b: &str| {
+            Config::parse(&format!(
+                "config:\n  host_groups:\n    - name: a\n      proxy: {{bind: {a}}}\n    - name: b\n      proxy: {{bind: {b}}}\n"
+            ))
+        };
+        let err = two("192.168.225.1", "192.168.225.1/24").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("both have proxy.bind"),
+            "{err:#}"
+        );
+        assert!(Config::parse("config:\n  host_groups:\n    - name: a\n      proxy: {}\n    - name: b\n      proxy: {}\n").is_err());
+        let cfg = two("192.168.225.1", "192.168.226.1").unwrap();
+        assert_eq!(cfg.proxy_groups().count(), 2);
     }
 
     #[test]

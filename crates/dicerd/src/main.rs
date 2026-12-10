@@ -37,7 +37,12 @@ fn init_logging(level: Option<&str>, client: bool) {
         Some(l) => tracing_subscriber::EnvFilter::new(l),
         None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             // Library crates stay quiet in client commands unless asked.
-            if client { "warn,dicer=info,dicerd=info" } else { "info" }.into()
+            if client {
+                "warn,dicer=info,dicerd=info"
+            } else {
+                "info"
+            }
+            .into()
         }),
     };
     let b = tracing_subscriber::fmt()
@@ -97,12 +102,7 @@ fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     let cmd = match args.cmd {
         Cmd::Client(cmd) => {
-            if !cli::is_service(&cmd) {
-                init_logging(args.log_level.as_deref(), true);
-            } else if let Some(l) = &args.log_level {
-                // SAFETY: single-threaded here; no runtime has started yet.
-                unsafe { std::env::set_var("DICER_LOG", l) };
-            }
+            init_logging(args.log_level.as_deref(), true);
             let code = cli::run(args.conn, cmd);
             use std::io::Write;
             let _ = std::io::stdout().flush();
@@ -153,7 +153,10 @@ fn main() -> anyhow::Result<()> {
         let store = Store::open(&paths.state_file())?;
         let token = load_token(&paths)?;
         let mgr = Manager::new(cfg.clone(), paths.clone(), store, rt);
-        mgr.start().await?;
+        if let Err(e) = mgr.start().await {
+            mgr.stop_proxy().await;
+            return Err(e);
+        }
 
         let shutdown = CancellationToken::new();
         let unix = !cfg.api.socket.is_empty() || cfg.api.bind_address.starts_with('/');
@@ -199,6 +202,7 @@ fn main() -> anyhow::Result<()> {
         tracing::info!("shutting down VMs");
         mgr.shutdown_all().await;
         mgr.release_host_network().await;
+        mgr.stop_proxy().await;
         Ok(())
     })
 }

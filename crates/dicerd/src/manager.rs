@@ -91,6 +91,10 @@ pub struct Manager {
     /// Per-group CA certificates (PEM) for the guest trust store, read at
     /// startup.
     ca_certs: StdMutex<HashMap<String, Vec<String>>>,
+    /// The egress proxy, when a host group has `proxy:`.
+    proxy: std::sync::OnceLock<dicer_proxy::Proxy>,
+    /// Dummy interfaces holding proxy bind addresses.
+    proxy_dummies: StdMutex<Vec<String>>,
     me: Weak<Manager>,
 }
 
@@ -137,6 +141,8 @@ impl Manager {
             vms: RwLock::default(),
             alloc: Mutex::new(()),
             ca_certs: StdMutex::default(),
+            proxy: std::sync::OnceLock::new(),
+            proxy_dummies: StdMutex::default(),
             me: me.clone(),
         })
     }
@@ -208,6 +214,7 @@ impl Manager {
                 .await
                 .with_context(|| format!("prepare host group {}", g.name))?;
         }
+        self.start_proxy().await?;
         let records: Vec<NodeRecord> = self.store.read(|s| s.nodes.values().cloned().collect());
         for rec in records {
             if self.cfg.group(&rec.group).is_none() {
@@ -268,6 +275,86 @@ impl Manager {
         Ok(())
     }
 
+    /// The egress proxy, if any host group has one.
+    pub fn proxy(&self) -> Option<&dicer_proxy::Proxy> {
+        self.proxy.get()
+    }
+
+    /// Opens the proxy state and starts the listeners of every host group
+    /// with `proxy:`, before any VM boots.
+    async fn start_proxy(&self) -> anyhow::Result<()> {
+        if self.cfg.proxy_groups().next().is_none() {
+            return Ok(());
+        }
+        let dir = self.paths.state_dir.join("proxy");
+        let proxy = dicer_proxy::Proxy::open(dicer_proxy::StoreConfig {
+            seal_key_file: dir.join("mk"),
+            dir,
+            upstream_roots: None,
+        })
+        .await?;
+        let _ = self.proxy.set(proxy.clone());
+        // Computed before any dummy interface is added.
+        let mut default_deny = None;
+        for (g, p) in self.cfg.proxy_groups() {
+            let deny = match p.deny_cidrs()? {
+                Some(d) => d,
+                None => {
+                    if default_deny.is_none() {
+                        default_deny = Some(dicer_proxy::egress::default_deny().await);
+                    }
+                    default_deny.clone().unwrap_or_default()
+                }
+            };
+            let ca = crate::ca::Ca::load(&self.paths.ca_dir(&g.name))?
+                .with_context(|| format!("host group {}: no CA for the proxy", g.name))?;
+            let bind = p.bind()?;
+            if let Some(name) = dicer_proxy::netdev::ensure_bind(bind)
+                .await
+                .with_context(|| format!("host group {}: proxy address {}", g.name, bind.ip))?
+            {
+                self.proxy_dummies.lock().unwrap().push(name);
+            }
+            proxy
+                .listen(dicer_proxy::ListenerConfig {
+                    hostgroup: g.name.clone(),
+                    ca_cert_pem: ca.cert_pem,
+                    ca_key_pem: ca.key_pem,
+                    bind: bind.ip,
+                    http_port: p.http_port,
+                    https_port: p.https_port,
+                    sans: p.sans.clone(),
+                    deny_cidrs: deny.clone(),
+                    mode: p.mode()?,
+                    trace: p.trace,
+                })
+                .await
+                .with_context(|| format!("host group {}: start proxy", g.name))?;
+            tracing::debug!(
+                "host group {}: proxy denies {}",
+                g.name,
+                deny.iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops the proxy and removes the dummy interfaces it added.
+    pub async fn stop_proxy(&self) {
+        if let Some(p) = self.proxy.get() {
+            p.shutdown().await;
+        }
+        let dummies = std::mem::take(&mut *self.proxy_dummies.lock().unwrap());
+        for d in dummies {
+            if let Err(e) = dicer_proxy::netdev::remove_dummy(&d).await {
+                tracing::warn!("remove {d}: {e:#}");
+            }
+        }
+    }
+
     /// Stop every VM (daemon shutdown). Persistent VMs keep their disks.
     pub async fn shutdown_all(&self) {
         let vms: Vec<_> = self.vms.read().await.values().cloned().collect();
@@ -301,6 +388,7 @@ impl Manager {
             if let Some(d) = &ov.drop {
                 spec.drop = dicer_net::config::parse_rules(d)?;
             }
+            g.add_proxy_allow(&mut spec);
         }
         Ok(spec)
     }

@@ -14,22 +14,20 @@ use serde::Deserialize;
 use serde_json::json;
 use std::net::IpAddr;
 
-/// The running proxy's listener, checked against the VM's host group.
+/// The listener of the VM's host group's proxy.
 pub async fn info(c: &Client, group: &str) -> anyhow::Result<(ProxyInfo, IpAddr)> {
-    let info: ProxyInfo = c.get("/proxy/v1/info").await.map_err(|e| {
-        match status_of(&e).map(|s| s.as_u16()) {
-            Some(503) => anyhow::anyhow!(
-                "the egress proxy is not running. Agents reach their API through it so that their credentials stay on this host: start it with `dicer proxy up --hostgroup {group} --bind IP` (see docs/agents.md), or pass --copy-credentials to copy the credential files into the VM instead"
-            ),
-            Some(404) => anyhow::anyhow!(
-                "the egress proxy does not report its address (GET /proxy/v1/info); update it"
+    let info: ProxyInfo = c
+        .get(&format!("/proxy/v1/info?hostgroup={}", seg(group)))
+        .await
+        .map_err(|e| match status_of(&e).map(|s| s.as_u16()) {
+            Some(503 | 404) => anyhow::anyhow!(
+                "host group {group} has no egress proxy; add `proxy:` to it in the daemon config (docs/agents.md), or pass --copy-credentials"
             ),
             _ => e.context("ask the egress proxy for its address"),
-        }
-    })?;
+        })?;
     if info.hostgroup != group {
         bail!(
-            "the egress proxy serves host group {:?} (its certificates come from that group's CA), not {group:?}; run a proxy for {group} or pick its group with --hostgroup",
+            "the egress proxy answered for host group {:?}, not {group:?}",
             info.hostgroup
         );
     }
@@ -39,7 +37,7 @@ pub async fn info(c: &Client, group: &str) -> anyhow::Result<(ProxyInfo, IpAddr)
         .with_context(|| format!("the proxy reports an invalid address {:?}", info.bind))?;
     if ip.is_unspecified() {
         bail!(
-            "the egress proxy listens on {ip}; start it with --bind set to the address VMs should use"
+            "the egress proxy of host group {group} listens on {ip}; set proxy.bind to the address VMs use"
         );
     }
     Ok((info, ip))

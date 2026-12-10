@@ -114,6 +114,20 @@ pub struct NewArgs {
     /// How long a graceful shutdown may take (Go duration, e.g. 90s).
     #[arg(long)]
     pub shutdown_timeout: Option<String>,
+    /// Run the egress proxy for the group in the daemon (with a generated
+    /// CA). Best with `--net isolated --drop 0.0.0.0/0`.
+    #[arg(long)]
+    pub proxy: bool,
+    /// Proxy listen address, or ADDRESS/PREFIX (default 192.168.222.1).
+    #[arg(long, requires = "proxy")]
+    pub proxy_bind: Option<String>,
+    /// Range the proxy never connects to (repeatable; default: private and
+    /// link-local ranges and the host's own subnets).
+    #[arg(long = "proxy-deny-cidr", value_name = "CIDR", requires = "proxy")]
+    pub proxy_deny_cidrs: Vec<String>,
+    /// strict or audit.
+    #[arg(long, requires = "proxy")]
+    pub proxy_mode: Option<String>,
 
     /// Not supported: DicerVM always uses devmapper.
     #[arg(long, hide = true)]
@@ -161,6 +175,25 @@ struct GroupOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     userdata: Option<String>,
     network: NetOut,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca: Option<CaOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyOut>,
+}
+
+#[derive(Serialize)]
+struct CaOut {
+    generate: bool,
+}
+
+#[derive(Serialize, Default)]
+struct ProxyOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deny_cidrs: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Default)]
@@ -461,6 +494,13 @@ pub fn render(a: &NewArgs, found_keys: Vec<String>) -> anyhow::Result<String> {
                 persistent: a.persistent,
                 userdata,
                 network: net,
+                ca: a.proxy.then_some(CaOut { generate: true }),
+                proxy: a.proxy.then(|| ProxyOut {
+                    bind: a.proxy_bind.clone(),
+                    mode: a.proxy_mode.clone(),
+                    deny_cidrs: (!a.proxy_deny_cidrs.is_empty())
+                        .then(|| a.proxy_deny_cidrs.clone()),
+                }),
             }],
             image: a.image.clone().unwrap_or_else(|| default_image().into()),
             hypervisor: "firecracker",
@@ -670,6 +710,51 @@ mod tests {
         assert!(load(&yaml).api.auth.enabled);
         let yaml = render(&args(&["s", "--api-auth=false"]), vec![]).unwrap();
         assert!(!load(&yaml).api.auth.enabled);
+    }
+
+    #[test]
+    fn proxy_is_emitted() {
+        let yaml = render(
+            &args(&[
+                "sbox",
+                "--net=isolated",
+                "--drop=0.0.0.0/0",
+                "--proxy",
+                "--find-ssh-keys=false",
+            ]),
+            vec![],
+        )
+        .unwrap();
+        let cfg = load(&yaml);
+        let g = &cfg.host_groups[0];
+        assert!(g.ca.generate);
+        assert_eq!(g.proxy, Some(dicerd::config::ProxyConfig::default()));
+        assert_eq!(
+            g.network_spec().unwrap().allow,
+            vec![
+                "192.168.222.1:3128".parse().unwrap(),
+                "192.168.222.1:3129".parse().unwrap()
+            ]
+        );
+
+        let yaml = render(
+            &args(&[
+                "sbox",
+                "--proxy",
+                "--proxy-bind=192.168.230.1/24",
+                "--proxy-deny-cidr=10.0.0.0/8",
+                "--proxy-mode=audit",
+            ]),
+            vec![],
+        )
+        .unwrap();
+        let p = load(&yaml).host_groups[0].proxy.clone().unwrap();
+        assert_eq!(p.bind, "192.168.230.1/24");
+        assert_eq!(p.mode, "audit");
+        assert_eq!(p.deny_cidrs, Some(vec!["10.0.0.0/8".to_string()]));
+
+        assert!(!render(&args(&["sbox"]), vec![]).unwrap().contains("proxy"));
+        assert!(T::try_parse_from(["new", "sbox", "--proxy-bind=1.2.3.4"]).is_err());
     }
 
     #[test]

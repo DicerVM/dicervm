@@ -44,11 +44,24 @@ type Upstream = Client<HttpsConnector<Egress>, Body>;
 
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// A connection stage: logged at info level with `trace`, else at debug.
+macro_rules! stage {
+    ($trace:expr, $($arg:tt)+) => {
+        if $trace {
+            tracing::info!($($arg)+)
+        } else {
+            tracing::debug!($($arg)+)
+        }
+    };
+}
+
 pub struct Shared {
     pub store: Arc<Store>,
     pub mode: Mode,
     pub egress: Egress,
     pub leaves: LeafCache,
+    /// Log each connection stage at info level.
+    pub trace: bool,
     upstream: Upstream,
 }
 
@@ -59,6 +72,7 @@ impl Shared {
         egress: Egress,
         leaves: LeafCache,
         client_tls: rustls::ClientConfig,
+        trace: bool,
     ) -> Self {
         let conn = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(client_tls)
@@ -73,6 +87,7 @@ impl Shared {
             mode,
             egress,
             leaves,
+            trace,
             upstream,
         }
     }
@@ -170,7 +185,7 @@ pub async fn serve_plain(sh: Arc<Shared>, l: TcpListener, stop: CancellationToke
                 Err(e) => { tracing::warn!("accept: {e}"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
             },
         };
-        debug!(%peer, listener = "http", "connection accepted");
+        stage!(sh.trace, %peer, listener = "http", "connection accepted");
         let _ = s.set_nodelay(true);
         tokio::spawn(serve_conn(sh.clone(), s, peer));
     }
@@ -191,13 +206,13 @@ pub async fn serve_tls(
                 Err(e) => { tracing::warn!("accept: {e}"); tokio::time::sleep(Duration::from_millis(100)).await; continue; }
             },
         };
-        debug!(%peer, listener = "https", "connection accepted");
+        stage!(sh.trace, %peer, listener = "https", "connection accepted");
         let _ = s.set_nodelay(true);
         let (sh, acceptor) = (sh.clone(), acceptor.clone());
         tokio::spawn(async move {
             match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(s)).await {
                 Ok(Ok(tls)) => {
-                    debug!(%peer, "proxy TLS handshake ok");
+                    stage!(sh.trace, %peer, "proxy TLS handshake ok");
                     serve_conn(sh, tls, peer).await
                 }
                 Ok(Err(e)) => info!("proxy TLS handshake from {peer} failed: {e}"),
@@ -225,7 +240,7 @@ where
 }
 
 async fn handle(sh: Arc<Shared>, peer: SocketAddr, req: Request<Incoming>) -> Response<Body> {
-    debug!(%peer, method = %req.method(), uri = %req.uri(), "request received");
+    stage!(sh.trace, %peer, method = %req.method(), uri = %req.uri(), "request received");
     let client = match proxy_token(req.headers()).and_then(|t| sh.store.authenticate(&t)) {
         Some(c) => c,
         None => {
@@ -237,7 +252,7 @@ async fn handle(sh: Arc<Shared>, peer: SocketAddr, req: Request<Incoming>) -> Re
             return proxy_auth_required();
         }
     };
-    debug!(%peer, client, "authenticated");
+    stage!(sh.trace, %peer, client, "authenticated");
     if req.method() == Method::CONNECT {
         connect(sh, client, req).await
     } else {
@@ -270,18 +285,18 @@ async fn connect(sh: Arc<Shared>, client: String, req: Request<Incoming>) -> Res
         tokio::spawn(mitm(sh, client, host, port, true, req));
         return empty_ok();
     };
-    debug!(client, host, port, rule = %m.rule.host, passthrough = m.rule.passthrough, "rule matched");
+    stage!(sh.trace, client, host, port, rule = %m.rule.host, passthrough = m.rule.passthrough, "rule matched");
     let addrs = match sh.egress.resolve(&host, port).await {
         Ok(a) => a,
         Err(e) => return egress_denied(&line, sh.mode, &e),
     };
-    debug!(client, host, port, "egress check passed");
+    stage!(sh.trace, client, host, port, "egress check passed");
     if m.rule.passthrough {
         let up = match sh.egress.connect_addrs(&host, &addrs).await {
             Ok(s) => s,
             Err(e) => return egress_denied(&line, sh.mode, &e),
         };
-        tokio::spawn(splice(client, host, port, up, req));
+        tokio::spawn(splice(sh.trace, client, host, port, up, req));
         return empty_ok();
     }
     tokio::spawn(mitm(sh, client, host, port, false, req));
@@ -298,6 +313,7 @@ fn egress_denied(line: &Line<'_>, mode: Mode, e: &EgressError) -> Response<Body>
 }
 
 async fn splice(
+    trace: bool,
     client: String,
     host: String,
     port: u16,
@@ -312,8 +328,8 @@ async fn splice(
             return;
         }
     };
-    debug!(client, host, port, "hijacked connection");
-    debug!(client, host, port, "wrote CONNECT 200");
+    stage!(trace, client, host, port, "hijacked connection");
+    stage!(trace, client, host, port, "wrote CONNECT 200");
     let mut down = TokioIo::new(upgraded);
     let (sent, received) = tokio::io::copy_bidirectional(&mut down, &mut up)
         .await
@@ -342,8 +358,8 @@ async fn mitm(
             return;
         }
     };
-    debug!(client, host, port, "hijacked connection");
-    debug!(client, host, port, "wrote CONNECT 200");
+    stage!(sh.trace, client, host, port, "hijacked connection");
+    stage!(sh.trace, client, host, port, "wrote CONNECT 200");
     let start = match tokio::time::timeout(
         TLS_HANDSHAKE_TIMEOUT,
         LazyConfigAcceptor::new(rustls::server::Acceptor::default(), TokioIo::new(upgraded)),
@@ -381,7 +397,14 @@ async fn mitm(
             return;
         }
     };
-    debug!(client, host, port, leaf = name, "issued MITM leaf");
+    stage!(
+        sh.trace,
+        client,
+        host,
+        port,
+        leaf = name,
+        "issued MITM leaf"
+    );
     let tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, start.into_stream(cfg)).await {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
@@ -395,8 +418,8 @@ async fn mitm(
             return;
         }
     };
-    debug!(client, host, port, "inner TLS handshake ok");
-    debug!(client, host, port, "entering MITM tunnel");
+    stage!(sh.trace, client, host, port, "inner TLS handshake ok");
+    stage!(sh.trace, client, host, port, "entering MITM tunnel");
     let svc = service_fn(move |req: Request<Incoming>| {
         let (sh, client, host) = (sh.clone(), client.clone(), host.clone());
         async move {

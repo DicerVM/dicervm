@@ -1,9 +1,10 @@
 # Egress proxy
 
-`dicer proxy up` runs an HTTP(S) proxy next to the daemon. VMs reach the
-internet only through it, and only where an allow rule lets them. It can add
-credentials to requests so the VM never holds them. It follows SlicerVM's
-`slicer proxy` and its admin API.
+The daemon runs an HTTP(S) proxy for each host group with a `proxy:`
+block. VMs reach the internet only through it, and only where an allow rule
+lets them. It can add credentials to requests so the VM never holds them.
+Its admin API follows SlicerVM's `slicer proxy` API; the `proxy:` block is
+a DicerVM extension (SlicerVM runs its proxy as a separate command).
 
 It is meant for host groups in isolated network mode whose `drop`/`allow`
 lists leave the proxy as the only reachable address. In bridge mode VMs
@@ -21,59 +22,68 @@ have NAT to the internet and do not need the proxy.
   with no rules reaches nothing. Rules are checked in the order they were
   added and the first match wins.
 
-## Setup
+Clients, secrets and rules are shared by every host group's proxy: a
+client can use any of them, and a rule change applies to all at once.
 
-The proxy uses the host group's CA (the one VMs trust with `ca: {generate:
-true}`) to issue its own certificate and the certificates it presents when
-it intercepts HTTPS. A host group config:
+## Setup
 
 ```yaml
 config:
   host_groups:
     - name: sbox
       count: 0
-      ca:
-        generate: true
       network:
         mode: isolated
         drop: ["0.0.0.0/0"]
-        allow: ["192.168.222.1:3128", "192.168.222.1:3129"]
+      proxy:
+        bind: 192.168.222.1
+        deny_cidrs: ["192.168.1.0/24"]
 ```
 
-Then, as root:
+Then, as root, `dicer up dicer.yaml`. `dicer new sbox --net isolated
+--drop 0.0.0.0/0 --proxy` writes such a config. `proxy: {}` or `proxy:
+true` takes every default.
 
-```sh
-dicer ca init --hostgroup sbox
-dicer proxy up --hostgroup sbox --bind 192.168.222.1 --deny-cidr 192.168.1.0/24
-dicer up dicer.yaml
-```
+The daemon starts the proxies before it boots any VM and stops them when
+it exits. Each one uses its host group's CA (`<state-dir>/ca/G`) to issue
+its own certificate and the certificates it presents when it intercepts
+HTTPS. A group with `proxy:` always has `ca: {generate: true}`, set
+implicitly when missing, so its VMs trust that CA.
 
-Flags of `proxy up`:
+When the group's `allow`/`drop` lists restrict traffic (there is an
+`allow` list, or `drop` has `0.0.0.0/0`), `<bind>:<http_port>` and
+`<bind>:<https_port>` are added to `allow`. Without such lists nothing is
+dropped, and the lists are left alone.
 
-- `--hostgroup G`: whose CA to use, from `<state-dir>/ca/G/ca.{crt,key}`.
-- `--bind IP` or `--bind IP/PREFIX` (default 192.168.222.1). When no
-  interface has the address, it is added to a dummy interface named `dpx`
-  plus the address in hex (192.168.222.1 gives `dpxc0a8de01`), as a /32 or
-  with the given prefix. An address that another interface already has is
-  left alone. 0.0.0.0 listens everywhere.
-- `--http-port` (3128) and `--https-port` (3129). Both speak the HTTP proxy
+Fields of `proxy:`:
+
+- `bind`: an address, or ADDRESS/PREFIX (default 192.168.222.1). Each
+  group needs its own. When no interface has the address, the daemon adds
+  it to a dummy interface named `dpx` plus the address in hex
+  (192.168.222.1 gives `dpxc0a8de01`), as a /32 or with the given prefix,
+  and deletes that interface when it stops. An address that another
+  interface already has, or a loopback address, is left alone.
+- `http_port` (3128) and `https_port` (3129). Both speak the HTTP proxy
   protocol; on the second the client first makes a TLS connection to the
-  proxy, whose certificate (proxy.crt in the proxy directory) is issued by
-  the group CA for the bind address and every `--san`.
-- `--deny-cidr CIDR` (repeatable): addresses the proxy never connects to,
-  whatever the rules say. The host name is resolved once and the proxy
-  connects only to the addresses it checked; if any of them is denied the
-  request is refused. Include the LAN and, usually, 127.0.0.0/8.
-- `--mode strict|audit` (default strict); see below.
-- `--trace`: debug logs for every stage of a connection: connection
+  proxy, whose certificate is issued by the group CA for the bind address
+  and every `sans` entry. 0 picks a free port.
+- `deny_cidrs`: addresses the proxy never connects to, whatever the rules
+  say. The host name is resolved once and the proxy connects only to the
+  addresses it checked; if any of them is denied the request is refused.
+  When unset, the list is 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10,
+  127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4,
+  ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 and the subnets of the
+  host's own addresses at startup. An explicit list replaces it; `[]`
+  denies nothing.
+- `mode`: `strict` (default) or `audit`; see below.
+- `trace`: log every stage of a connection at info level: connection
   accepted, request received, authenticated, rule matched, egress check
   passed, hijacked connection, wrote CONNECT 200, issued MITM leaf, inner
   TLS handshake ok, entering MITM tunnel.
-- `--state-dir` (default /var/lib/dicer): the proxy keeps its files in
-  `<state-dir>/proxy`. Use the daemon's state directory so the daemon finds
-  the admin socket.
-- `--seal-key-file` (default `<state-dir>/proxy/mk`).
-- `--san NAME` (repeatable): extra names or addresses for proxy.crt.
+- `sans`: extra names or addresses for the listener certificate.
+
+The daemon fails to start when a proxy cannot bind its address or ports.
+
 
 ## Using it from a VM
 
@@ -427,17 +437,15 @@ config:
   host_groups:
     - name: sbox
       dns_servers: ["127.0.0.1"]
-      ca:
-        generate: true
       network:
         mode: isolated
         drop: ["0.0.0.0/0"]
-        allow: ["192.168.222.1:3128", "192.168.222.1:3129"]
+      proxy: {}
 ```
 
 The guest has to trust the proxy's certificate: the helper verifies the
 proxy's TLS port against the guest trust store, which holds the group's CA
-(`ca: generate: true`) after boot, plus /runner/ca.crt.
+after boot, plus /runner/ca.crt.
 
 ### Install
 
@@ -566,18 +574,25 @@ In `<state-dir>/proxy` (mode 0700):
   message authentication failed`.
 - `mk`: the master key, 64 hex digits, created 0600 with the first state.
   An existing state with a missing key is an error rather than a new key.
-- `proxy.crt` and `proxy.key`: the listener certificate, reissued when the
-  CA or the names change or it expires within 7 days.
-- `admin.sock`: the admin API (0600). The daemon passes `/proxy/v1/*` to
-  it and answers 503 `{"error":"proxy is not running"}` when it is absent.
+- `proxy-G.crt` and `proxy-G.key`: host group G's listener certificate,
+  reissued when the CA or the names change or it expires within 7 days.
 
-Besides the SlicerVM routes, the admin API answers `GET /proxy/v1/info`
-with the listener and the host group whose CA the proxy uses, for clients
-that configure guests (the agent launchers do):
+## Admin API
+
+The daemon serves `/proxy/v1/*` on its own API, with the same
+authentication. When no host group has a proxy, every route answers 503
+`{"error":"proxy is not running: ..."}`.
+
+Besides the SlicerVM routes, `GET /proxy/v1/info?hostgroup=G` returns
+where group G's proxy listens, for clients that configure guests (the agent
+launchers do):
 
 ```json
 {"bind": "192.168.222.1", "http_port": 3128, "https_port": 3129, "hostgroup": "sbox", "mode": "strict"}
 ```
+
+An unknown group or one without a proxy gets 404. Without `hostgroup` the
+only proxy is returned, or 400 when several groups have one.
 
 ## Differences from SlicerVM
 

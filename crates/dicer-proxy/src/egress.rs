@@ -16,6 +16,45 @@ use tokio::net::TcpStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Ranges denied when a host group's proxy sets no `deny_cidrs`: this
+/// network, loopback, link-local (cloud metadata), the private and
+/// carrier-grade NAT ranges, multicast, and their IPv6 counterparts.
+pub const DEFAULT_DENY: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+/// [`DEFAULT_DENY`] plus the subnets of the host's own addresses (which
+/// may be public).
+pub async fn default_deny() -> Vec<IpNet> {
+    let mut out: Vec<IpNet> = DEFAULT_DENY
+        .iter()
+        .map(|s| s.parse().expect("valid default deny range"))
+        .collect();
+    match crate::netdev::local_subnets().await {
+        Ok(nets) => {
+            for n in nets {
+                if !out.iter().any(|o| o.contains(&n)) {
+                    out.push(n);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("listing host addresses for the default deny list: {e:#}"),
+    }
+    out
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum EgressError {
     #[error("{host} resolves to {ip}, which is in denied range {net}")]

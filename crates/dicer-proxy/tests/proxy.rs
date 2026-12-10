@@ -3,7 +3,7 @@
 
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use bytes::Bytes;
-use dicer_proxy::{Config, Mode, Running};
+use dicer_proxy::{ListenerConfig, Mode, Proxy, StoreConfig};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -253,20 +253,71 @@ impl Env {
     }
 }
 
-fn config(dir: &Path, ca: &(String, String), up: &Upstream, mode: Mode, deny: &[&str]) -> Config {
-    Config {
-        dir: dir.join("proxy"),
-        seal_key_file: dir.join("proxy/mk"),
+struct Config {
+    store: StoreConfig,
+    listener: ListenerConfig,
+}
+
+/// A proxy with one listener pair and the admin API on a Unix socket.
+struct Running {
+    proxy: Proxy,
+    http_addr: SocketAddr,
+    https_addr: SocketAddr,
+    admin_socket: PathBuf,
+}
+
+impl Running {
+    async fn shutdown(self) {
+        self.proxy.shutdown().await;
+    }
+}
+
+async fn start(cfg: Config) -> anyhow::Result<Running> {
+    let sock = cfg.store.dir.join("admin.sock");
+    let proxy = Proxy::open(cfg.store).await?;
+    let l = proxy.listen(cfg.listener).await?;
+    proxy.serve_admin_socket(&sock)?;
+    Ok(Running {
+        proxy,
+        http_addr: l.http_addr,
+        https_addr: l.https_addr,
+        admin_socket: sock,
+    })
+}
+
+fn listener(
+    group: &str,
+    ca: &(String, String),
+    bind: &str,
+    mode: Mode,
+    deny: &[&str],
+) -> ListenerConfig {
+    ListenerConfig {
+        hostgroup: group.into(),
         ca_cert_pem: ca.0.clone(),
         ca_key_pem: ca.1.clone(),
-        bind: "127.0.0.1".parse().unwrap(),
+        bind: bind.parse().unwrap(),
         http_port: 0,
         https_port: 0,
         sans: vec!["localhost".into()],
         deny_cidrs: deny.iter().map(|d| d.parse().unwrap()).collect(),
         mode,
-        hostgroup: "sbox".into(),
+        trace: true,
+    }
+}
+
+fn store_config(dir: &Path, up: &Upstream) -> StoreConfig {
+    StoreConfig {
+        dir: dir.join("proxy"),
+        seal_key_file: dir.join("proxy/mk"),
         upstream_roots: Some(vec![up.root.clone()]),
+    }
+}
+
+fn config(dir: &Path, ca: &(String, String), up: &Upstream, mode: Mode, deny: &[&str]) -> Config {
+    Config {
+        store: store_config(dir, up),
+        listener: listener("sbox", ca, "127.0.0.1", mode, deny),
     }
 }
 
@@ -275,7 +326,7 @@ async fn env_with(mode: Mode, deny: &[&str]) -> Env {
     let d = tempfile::tempdir().unwrap();
     let up = start_upstream().await;
     let (cert, key, root) = make_ca("group-ca");
-    let proxy = dicer_proxy::start(config(d.path(), &(cert, key), &up, mode, deny))
+    let proxy = start(config(d.path(), &(cert, key), &up, mode, deny))
         .await
         .unwrap();
     Env {
@@ -968,7 +1019,7 @@ async fn state_survives_restart_and_wrong_key_fails() {
         json!({"client": "restart-1", "host": "localhost", "ports": [port]}),
     )
     .await;
-    let proxy_crt = std::fs::read(e.dir.join("proxy/proxy.crt")).unwrap();
+    let proxy_crt = std::fs::read(e.dir.join("proxy/proxy-sbox.crt")).unwrap();
     let ca_pem;
     let ca_key;
     {
@@ -980,7 +1031,7 @@ async fn state_survives_restart_and_wrong_key_fails() {
         ca_key = k;
         e.group_root = root;
     }
-    let p = dicer_proxy::start(config(
+    let p = start(config(
         &e.dir,
         &(ca_pem.clone(), ca_key.clone()),
         &e.up,
@@ -991,7 +1042,7 @@ async fn state_survives_restart_and_wrong_key_fails() {
     .unwrap();
     // A different CA: the listener certificate was reissued.
     assert_ne!(
-        std::fs::read(e.dir.join("proxy/proxy.crt")).unwrap(),
+        std::fs::read(e.dir.join("proxy/proxy-sbox.crt")).unwrap(),
         proxy_crt
     );
     e.proxy = Some(p);
@@ -1002,7 +1053,7 @@ async fn state_survives_restart_and_wrong_key_fails() {
     e.proxy.take().unwrap().shutdown().await;
 
     std::fs::write(e.dir.join("proxy/mk"), format!("{}\n", "ab".repeat(32))).unwrap();
-    let err = dicer_proxy::start(config(
+    let err = start(config(
         &e.dir,
         &(ca_pem.clone(), ca_key.clone()),
         &e.up,
@@ -1021,11 +1072,148 @@ async fn state_survives_restart_and_wrong_key_fails() {
     // A missing key with existing state is an error too, not a new key.
     std::fs::remove_file(e.dir.join("proxy/mk")).unwrap();
     assert!(
-        dicer_proxy::start(config(&e.dir, &(ca_pem, ca_key), &e.up, Mode::Strict, &[]))
+        start(config(&e.dir, &(ca_pem, ca_key), &e.up, Mode::Strict, &[]))
             .await
             .is_err()
     );
     assert!(!e.dir.join("proxy/mk").exists());
+}
+
+/// CONNECT through a plain listener, then TLS to `host` trusting only
+/// `root`; the GET's status, or the CONNECT's on refusal, or 0 when the
+/// TLS handshake fails.
+async fn get_via(
+    http_addr: SocketAddr,
+    root: &CertificateDer<'static>,
+    host: &str,
+    port: u16,
+    token: &str,
+) -> u16 {
+    let (code, tunnel) = connect(http_addr, None, &format!("{host}:{port}"), Some(token)).await;
+    let Some(tunnel) = tunnel else {
+        return code;
+    };
+    let c = tokio_rustls::TlsConnector::from(client_tls(root));
+    let Ok(tls) = c
+        .connect(ServerName::try_from(host.to_string()).unwrap(), tunnel)
+        .await
+    else {
+        return 0;
+    };
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    send(&mut tx, "GET", "/", None).await.0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_store_two_host_groups() {
+    logs();
+    let d = tempfile::tempdir().unwrap();
+    let up = start_upstream().await;
+    let port = up.https.port();
+    let (ca_a, key_a, root_a) = make_ca("group-a");
+    let (ca_b, key_b, root_b) = make_ca("group-b");
+    let proxy = Proxy::open(store_config(d.path(), &up)).await.unwrap();
+    let a = proxy
+        .listen(listener(
+            "ga",
+            &(ca_a.clone(), key_a.clone()),
+            "127.0.0.1",
+            Mode::Strict,
+            &[],
+        ))
+        .await
+        .unwrap();
+    let b = proxy
+        .listen(listener(
+            "gb",
+            &(ca_b, key_b),
+            "127.0.0.2",
+            Mode::Strict,
+            &[],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(b.info.bind, "127.0.0.2");
+    // One listener pair per host group.
+    assert!(
+        proxy
+            .listen(listener(
+                "ga",
+                &(ca_a, key_a),
+                "127.0.0.3",
+                Mode::Strict,
+                &[]
+            ))
+            .await
+            .is_err()
+    );
+    // Each group has its own listener certificate.
+    for g in ["ga", "gb"] {
+        assert!(proxy.cert_files(g).0.is_file());
+    }
+    let sock = d.path().join("admin.sock");
+    proxy.serve_admin_socket(&sock).unwrap();
+
+    let (s, v) = admin(&sock, "GET", "/proxy/v1/info", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("ga, gb"), "{v}");
+    let (s, v) = admin(&sock, "GET", "/proxy/v1/info?hostgroup=gb", None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        serde_json::from_value::<dicer_proxy::ProxyInfo>(v).unwrap(),
+        b.info
+    );
+    let (s, _) = admin(&sock, "GET", "/proxy/v1/info?hostgroup=gc", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let (s, v) = admin(
+        &sock,
+        "POST",
+        "/proxy/v1/clients",
+        Some(json!({"name": "vm-1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+    let (s, _) = admin(
+        &sock,
+        "POST",
+        "/proxy/v1/allows",
+        Some(json!({"client": "vm-1", "host": "localhost", "ports": [port]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // The client works through both listeners; each signs its leaves with
+    // its own group's CA.
+    assert_eq!(
+        get_via(a.http_addr, &root_a, "localhost", port, &token).await,
+        200
+    );
+    assert_eq!(
+        get_via(b.http_addr, &root_b, "localhost", port, &token).await,
+        200
+    );
+    assert_eq!(
+        get_via(a.http_addr, &root_b, "localhost", port, &token).await,
+        0
+    );
+    assert_eq!(
+        get_via(b.http_addr, &root_a, "localhost", port, &token).await,
+        0
+    );
+
+    // A revoked rule stops matching on both at once.
+    let (s, _) = admin(&sock, "DELETE", "/proxy/v1/allows/vm-1/localhost", None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    for addr in [a.http_addr, b.http_addr] {
+        assert_eq!(get_via(addr, &root_a, "localhost", port, &token).await, 403);
+    }
+    proxy.shutdown().await;
+    assert!(proxy.listeners().is_empty());
 }
 
 // ---------- adopted (OAuth / GitHub App) secrets ----------
@@ -1294,7 +1482,7 @@ async fn adopted_secrets_refresh_and_inject() {
     let (c, k, root) = make_ca("group-ca-oauth");
     e.group_root = root;
     e.proxy = Some(
-        dicer_proxy::start(config(&e.dir, &(c, k), &e.up, Mode::Strict, &[]))
+        start(config(&e.dir, &(c, k), &e.up, Mode::Strict, &[]))
             .await
             .unwrap(),
     );

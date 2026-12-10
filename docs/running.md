@@ -111,8 +111,8 @@ example `dicer vm exec vm-1 --uid 0 -- dicer-agent ca list`. `ca install`
 without files fetches the group's CAs from the host again. Restart
 long-running programs after a change so they reload the trust store.
 
-The same CA is used by the egress proxy, `dicer proxy up`, to intercept
-HTTPS from the group's VMs; see docs/proxy.md.
+The same CA is used by the group's egress proxy (`proxy:`, which turns on
+`ca.generate`) to intercept HTTPS from the group's VMs; see docs/proxy.md.
 
 ## Allow and drop rules
 
@@ -139,6 +139,9 @@ more specific one wins: a longer prefix beats a shorter one, and at the same
 prefix an entry with a port beats one without (and `drop` beats `allow`). So
 the example above lets VMs reach only ports 3128 and 3129 of 192.168.222.1,
 and `allow: [10.0.0.0/8]` with `drop: [10.1.0.0/16]` keeps 10.1.0.0/16 out.
+A group with a `proxy:` block gets the proxy's two ports added to `allow`
+when the lists restrict traffic, so they need not be listed
+(docs/proxy.md).
 
 The rules are enforced on the host in the `ip dicer` nftables table: in a
 `vm-<tap>` chain for traffic the host forwards, and in `vm-<tap>-in` for

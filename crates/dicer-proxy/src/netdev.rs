@@ -53,13 +53,14 @@ const EEXIST: i32 = 17;
 /// are left alone. When another interface already has the address nothing
 /// is changed; otherwise the per-address dummy interface is created (or
 /// updated to the requested prefix, /32 by default) and brought up.
-pub async fn ensure_bind(bind: Bind) -> anyhow::Result<()> {
+/// Returns the dummy interface's name when the address is on it.
+pub async fn ensure_bind(bind: Bind) -> anyhow::Result<Option<String>> {
     if bind.ip.is_unspecified() || bind.ip.is_loopback() {
-        return Ok(());
+        return Ok(None);
     }
     let IpAddr::V4(ip) = bind.ip else {
         bail!(
-            "--bind: only IPv4 addresses can be set up automatically; add {} to an interface first",
+            "only IPv4 addresses can be set up automatically; add {} to an interface first",
             bind.ip
         );
     };
@@ -84,11 +85,12 @@ pub async fn ensure_bind(bind: Bind) -> anyhow::Result<()> {
         && (bind.prefix.is_none() || *p == prefix)
     {
         tracing::info!("{ip} is on {name}");
-        return set_up(&h, dummy_idx.unwrap()).await;
+        set_up(&h, dummy_idx.unwrap()).await?;
+        return Ok(Some(name));
     }
     if owners.iter().any(|(i, _, _)| Some(*i) != dummy_idx) {
         tracing::info!("{ip} is already on a local interface; not creating {name}");
-        return Ok(());
+        return Ok(None);
     }
 
     let idx = match dummy_idx {
@@ -125,7 +127,57 @@ pub async fn ensure_bind(bind: Bind) -> anyhow::Result<()> {
     }
     set_up(&h, idx).await?;
     tracing::info!("added {ip}/{prefix} to dummy interface {name}");
+    Ok(Some(name))
+}
+
+/// Deletes a dummy interface made by [`ensure_bind`]; a missing one is
+/// not an error.
+pub async fn remove_dummy(name: &str) -> anyhow::Result<()> {
+    if !name.starts_with("dpx") {
+        bail!("{name} is not a proxy dummy interface");
+    }
+    let (conn, h, _) = rtnetlink::new_connection().context("open netlink socket")?;
+    tokio::spawn(conn);
+    let Some(idx) = link_index(&h, name).await? else {
+        return Ok(());
+    };
+    h.link()
+        .del(idx)
+        .execute()
+        .await
+        .with_context(|| format!("delete {name}"))?;
+    tracing::info!("removed dummy interface {name}");
     Ok(())
+}
+
+/// The networks of the host's own addresses, loopback excluded.
+pub async fn local_subnets() -> anyhow::Result<Vec<ipnet::IpNet>> {
+    let (conn, h, _) = rtnetlink::new_connection().context("open netlink socket")?;
+    tokio::spawn(conn);
+    let mut out: Vec<ipnet::IpNet> = vec![];
+    let mut addrs = h.address().get().execute();
+    while let Some(msg) = addrs.try_next().await.context("list addresses")? {
+        let ip = msg.attributes.iter().find_map(|a| match a {
+            AddressAttribute::Local(x) => Some(*x),
+            _ => None,
+        });
+        let ip = ip.or_else(|| {
+            msg.attributes.iter().find_map(|a| match a {
+                AddressAttribute::Address(x) => Some(*x),
+                _ => None,
+            })
+        });
+        let Some(ip) = ip.filter(|ip| !ip.is_loopback()) else {
+            continue;
+        };
+        if let Ok(net) = ipnet::IpNet::new(ip, msg.header.prefix_len) {
+            let net = net.trunc();
+            if !out.contains(&net) {
+                out.push(net);
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn link_index(h: &Handle, name: &str) -> anyhow::Result<Option<u32>> {
