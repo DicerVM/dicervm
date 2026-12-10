@@ -1,0 +1,289 @@
+//! The `network:` block of a host group in the YAML config, and its
+//! conversion into a [`NetworkSpec`].
+
+use std::net::Ipv4Addr;
+
+use ipnet::Ipv4Net;
+use serde::{Deserialize, Serialize};
+
+use crate::{Mode, NetworkSpec};
+
+pub const DEFAULT_BRIDGE: &str = "brvm0";
+pub const DEFAULT_TAP_PREFIX: &str = "vm";
+pub const DEFAULT_GATEWAY: &str = "192.168.137.1/24";
+/// SlicerVM limits `tap_prefix` to 14 characters.
+pub const MAX_TAP_PREFIX: usize = 14;
+
+/// The host group's `network:` block, as written in the config file.
+///
+/// Every field is optional; empty strings mean "use the default".
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    /// `""` or `"bridge"` for bridge mode, `"isolated"` for isolated mode.
+    pub mode: String,
+    pub bridge: String,
+    pub tap_prefix: String,
+    /// Gateway with prefix, e.g. `192.168.137.1/24`.
+    pub gateway: String,
+    /// `"<first>-<last>"`, or a CIDR (`169.254.100.0/22`).
+    pub range: String,
+    pub addresses: Vec<String>,
+    pub drop: Vec<String>,
+    pub allow: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("network config: {0}")]
+pub struct ConfigError(pub String);
+
+fn err(msg: impl Into<String>) -> ConfigError {
+    ConfigError(msg.into())
+}
+
+/// Parses `"a.b.c.d-e.f.g.h"` or a CIDR into an inclusive range.
+pub fn parse_range(s: &str) -> Result<(Ipv4Addr, Ipv4Addr), ConfigError> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once('-') {
+        let a: Ipv4Addr = a
+            .trim()
+            .parse()
+            .map_err(|_| err(format!("bad range start in {s:?}")))?;
+        let b: Ipv4Addr = b
+            .trim()
+            .parse()
+            .map_err(|_| err(format!("bad range end in {s:?}")))?;
+        if u32::from(a) > u32::from(b) {
+            return Err(err(format!("range {s:?} ends before it starts")));
+        }
+        Ok((a, b))
+    } else {
+        let net: Ipv4Net = s.parse().map_err(|_| err(format!("bad range {s:?}")))?;
+        Ok((net.network(), net.broadcast()))
+    }
+}
+
+/// Parses a CIDR; a bare address means a /32.
+pub fn parse_cidr(s: &str) -> Result<Ipv4Net, ConfigError> {
+    let s = s.trim();
+    if let Ok(net) = s.parse::<Ipv4Net>() {
+        return Ok(net.trunc());
+    }
+    s.parse::<Ipv4Addr>()
+        .map(Ipv4Net::from)
+        .map_err(|_| err(format!("bad CIDR {s:?}")))
+}
+
+pub fn parse_cidrs(list: &[String]) -> Result<Vec<Ipv4Net>, ConfigError> {
+    list.iter().map(|s| parse_cidr(s)).collect()
+}
+
+impl NetworkSpec {
+    /// Resolves a group's config block. `dns_servers` is the host group's
+    /// `dns_servers` list; empty means the defaults (8.8.8.8, 1.1.1.1).
+    pub fn from_config(
+        group: &str,
+        cfg: &NetworkConfig,
+        dns_servers: &[String],
+    ) -> Result<Self, ConfigError> {
+        let mode = match cfg.mode.trim() {
+            "" | "bridge" => Mode::Bridge,
+            "isolated" => Mode::Isolated,
+            other => return Err(err(format!("unknown mode {other:?}"))),
+        };
+        let or = |v: &str, d: &str| {
+            if v.trim().is_empty() {
+                d.to_string()
+            } else {
+                v.trim().to_string()
+            }
+        };
+        let bridge = or(&cfg.bridge, DEFAULT_BRIDGE);
+        if bridge.len() > crate::IFNAMSIZ_MAX {
+            return Err(err(format!(
+                "bridge name {bridge:?} is longer than 15 bytes"
+            )));
+        }
+        let tap_prefix = or(&cfg.tap_prefix, DEFAULT_TAP_PREFIX);
+        if tap_prefix.len() > MAX_TAP_PREFIX {
+            return Err(err(format!(
+                "tap_prefix {tap_prefix:?} is longer than {MAX_TAP_PREFIX} characters"
+            )));
+        }
+        if tap_prefix.contains(['/', ' ', ':']) {
+            return Err(err(format!(
+                "tap_prefix {tap_prefix:?} has invalid characters"
+            )));
+        }
+        let gateway =
+            match mode {
+                Mode::Bridge => {
+                    let g = or(&cfg.gateway, DEFAULT_GATEWAY);
+                    Some(g.parse::<Ipv4Net>().map_err(|_| {
+                        err(format!("bad gateway {g:?} (want e.g. 192.168.137.1/24)"))
+                    })?)
+                }
+                Mode::Isolated => None,
+            };
+        let range = match cfg.range.trim() {
+            "" => None,
+            r => Some(parse_range(r)?),
+        };
+        let addresses = cfg
+            .addresses
+            .iter()
+            .map(|a| {
+                a.trim()
+                    .parse()
+                    .map_err(|_| err(format!("bad address {a:?}")))
+            })
+            .collect::<Result<_, _>>()?;
+        let dns_servers = dns_servers
+            .iter()
+            .map(|a| {
+                a.trim()
+                    .parse()
+                    .map_err(|_| err(format!("bad DNS server {a:?}")))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(NetworkSpec {
+            group: group.to_string(),
+            mode,
+            bridge,
+            tap_prefix,
+            gateway,
+            range,
+            addresses,
+            allow: parse_cidrs(&cfg.allow)?,
+            drop: parse_cidrs(&cfg.drop)?,
+            dns_servers,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults() {
+        let spec = NetworkSpec::from_config("sbox", &NetworkConfig::default(), &[]).unwrap();
+        assert_eq!(spec.mode, Mode::Bridge);
+        assert_eq!(spec.bridge, "brvm0");
+        assert_eq!(spec.tap_prefix, "vm");
+        assert_eq!(spec.gateway, Some("192.168.137.1/24".parse().unwrap()));
+        assert_eq!(spec.range, None);
+        assert!(spec.dns_servers.is_empty());
+        assert_eq!(
+            spec.effective_dns(),
+            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(1, 1, 1, 1)]
+        );
+    }
+
+    #[test]
+    fn full_config_from_json() {
+        let cfg: NetworkConfig = serde_json::from_value(serde_json::json!({
+            "mode": "bridge",
+            "bridge": "brsbox0",
+            "tap_prefix": "sbox",
+            "gateway": "10.10.0.1/16",
+            "range": "10.10.0.10 - 10.10.0.50",
+            "addresses": ["10.10.0.7"],
+            "drop": ["10.0.0.0/8", "192.168.1.5"],
+            "allow": []
+        }))
+        .unwrap();
+        let spec = NetworkSpec::from_config("sbox", &cfg, &["9.9.9.9".into()]).unwrap();
+        assert_eq!(spec.bridge, "brsbox0");
+        assert_eq!(spec.gateway, Some("10.10.0.1/16".parse().unwrap()));
+        assert_eq!(
+            spec.range,
+            Some(("10.10.0.10".parse().unwrap(), "10.10.0.50".parse().unwrap()))
+        );
+        assert_eq!(spec.addresses, vec![Ipv4Addr::new(10, 10, 0, 7)]);
+        assert_eq!(
+            spec.drop,
+            vec![
+                "10.0.0.0/8".parse().unwrap(),
+                "192.168.1.5/32".parse().unwrap()
+            ]
+        );
+        assert_eq!(spec.dns_servers, vec![Ipv4Addr::new(9, 9, 9, 9)]);
+    }
+
+    #[test]
+    fn isolated_config() {
+        let cfg = NetworkConfig {
+            mode: "isolated".into(),
+            range: "169.254.100.0/22".into(),
+            allow: vec!["1.1.1.0/24".into()],
+            gateway: "garbage is ignored in isolated mode".into(),
+            ..Default::default()
+        };
+        let spec = NetworkSpec::from_config("iso", &cfg, &[]).unwrap();
+        assert_eq!(spec.mode, Mode::Isolated);
+        assert_eq!(spec.gateway, None);
+        assert_eq!(
+            spec.range,
+            Some((
+                "169.254.100.0".parse().unwrap(),
+                "169.254.103.255".parse().unwrap()
+            ))
+        );
+        assert_eq!(spec.subnet().unwrap(), "169.254.100.0/22".parse().unwrap());
+    }
+
+    #[test]
+    fn rejects_bad_values() {
+        let bad = [
+            NetworkConfig {
+                mode: "macvtap".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                tap_prefix: "fifteen-chars-x".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                bridge: "a-very-long-bridge".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                gateway: "192.168.137.1".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                range: "10.0.0.9-10.0.0.1".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                range: "nope".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                addresses: vec!["1.2.3".into()],
+                ..Default::default()
+            },
+            NetworkConfig {
+                drop: vec!["10.0.0.0/33".into()],
+                ..Default::default()
+            },
+        ];
+        for cfg in bad {
+            assert!(NetworkSpec::from_config("g", &cfg, &[]).is_err(), "{cfg:?}");
+        }
+        assert!(NetworkSpec::from_config("g", &NetworkConfig::default(), &["x".into()]).is_err());
+    }
+
+    #[test]
+    fn cidr_parsing_truncates() {
+        assert_eq!(
+            parse_cidr("10.1.2.3/8").unwrap(),
+            "10.0.0.0/8".parse().unwrap()
+        );
+        assert_eq!(
+            parse_cidr(" 1.2.3.4 ").unwrap(),
+            "1.2.3.4/32".parse().unwrap()
+        );
+    }
+}
