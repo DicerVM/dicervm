@@ -161,6 +161,9 @@ pub struct HostGroupConfig {
     /// Per-group image override.
     #[serde(default)]
     pub image: String,
+    /// CA certificates the group's VMs trust.
+    #[serde(default)]
+    pub ca: crate::ca::CaConfig,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
 }
@@ -262,6 +265,11 @@ impl Config {
             }
             g.network_spec()
                 .with_context(|| format!("host group {}", g.name))?;
+            for f in &g.ca.files {
+                if f.trim().is_empty() {
+                    bail!("host group {}: empty path in ca.files", g.name);
+                }
+            }
         }
         Ok(())
     }
@@ -301,6 +309,9 @@ impl Paths {
     }
     pub fn state_file(&self) -> PathBuf {
         self.state_dir.join("state.json")
+    }
+    pub fn ca_dir(&self, group: &str) -> PathBuf {
+        crate::ca::ca_dir(&self.state_dir, group)
     }
     pub fn secrets_dir(&self) -> PathBuf {
         self.state_dir.join("secrets")

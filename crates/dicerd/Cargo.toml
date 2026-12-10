@@ -47,6 +47,9 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 crossterm = "0.29"
 tar = "0.4"
 globset = "0.4"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+x509-parser = "0.18"
+time = "0.3"
 
 [dev-dependencies]
 tempfile.workspace = true

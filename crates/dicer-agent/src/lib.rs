@@ -5,6 +5,7 @@
 
 pub mod bg;
 pub mod boot;
+pub mod ca;
 pub mod cp;
 pub mod error;
 pub mod exec;

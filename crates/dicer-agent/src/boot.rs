@@ -2,7 +2,7 @@
 //!
 //! At startup the agent fetches its [`BootConfig`] from the daemon (vsock CID 2,
 //! port [`BOOT_PORT`], HTTP/1.1) and applies it: hostname, DNS, fork fixups,
-//! SSH keys, secrets and userdata. Every step is idempotent and logged, and a
+//! SSH keys, CA certificates, secrets and userdata. Every step is idempotent and logged, and a
 //! failing step never stops the others.
 
 use crate::{
@@ -70,6 +70,8 @@ pub struct BootPaths {
     /// User whose `authorized_keys` get the SSH keys and who is exported to
     /// userdata as `TARGET_USER`; `None` means [`user::default_user`].
     pub user: Option<RunAs>,
+    /// Trust store locations for `ca_certs`.
+    pub ca: crate::ca::CaPaths,
 }
 
 impl Default for BootPaths {
@@ -80,6 +82,7 @@ impl Default for BootPaths {
             userdata_log: "/var/log/dicer-userdata.log".into(),
             set_kernel_hostname: true,
             user: None,
+            ca: crate::ca::CaPaths::default(),
         }
     }
 }
@@ -274,6 +277,15 @@ pub async fn run(boot: Arc<Boot>, state: AppState) {
             "ssh keys",
             install_ssh_keys(&p.user(), &cfg.ssh_keys).map(|n| format!("{n} added")),
         );
+    }
+    if !cfg.ca_certs.is_empty() {
+        let ca = p.ca.clone();
+        let certs = cfg.ca_certs.clone();
+        let r = tokio::task::spawn_blocking(move || ca.install(&certs))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        step("ca certificates", r.map(|n| format!("{n} added")));
     }
     match boot.sync_secrets().await {
         Ok(n) => tracing::info!("boot: secrets: {n} written"),

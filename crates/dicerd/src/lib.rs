@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod api;
+pub mod ca;
 pub mod config;
 pub mod manager;
 pub mod runtime;

@@ -87,6 +87,9 @@ pub struct Manager {
     vms: RwLock<HashMap<String, Arc<Vm>>>,
     /// Per-group IPAM and hostname allocation.
     alloc: Mutex<()>,
+    /// Per-group CA certificates (PEM) for the guest trust store, read at
+    /// startup.
+    ca_certs: StdMutex<HashMap<String, Vec<String>>>,
     me: Weak<Manager>,
 }
 
@@ -130,6 +133,7 @@ impl Manager {
             runtime,
             vms: RwLock::default(),
             alloc: Mutex::new(()),
+            ca_certs: StdMutex::default(),
             me: me.clone(),
         })
     }
@@ -182,6 +186,18 @@ impl Manager {
     /// Prepare groups, bring back persistent VMs, drop ephemeral ones, and
     /// create the `count` VMs each group declares.
     pub async fn start(&self) -> anyhow::Result<()> {
+        for g in &self.cfg.host_groups {
+            if !g.ca.is_empty() {
+                let certs = crate::ca::group_certs(&self.paths.state_dir, &g.name, &g.ca)
+                    .with_context(|| format!("CA for host group {}", g.name))?;
+                tracing::info!(
+                    "host group {}: {} CA certificate(s) for guests",
+                    g.name,
+                    certs.len()
+                );
+                self.ca_certs.lock().unwrap().insert(g.name.clone(), certs);
+            }
+        }
         for g in &self.cfg.host_groups {
             let net = g.network_spec()?;
             self.runtime
@@ -1046,6 +1062,13 @@ impl BootProvider for Boot {
             userdata: rec.userdata.clone(),
             ssh_keys: rec.ssh_keys.clone(),
             fixups: rec.fixups.clone(),
+            ca_certs: m
+                .ca_certs
+                .lock()
+                .unwrap()
+                .get(&rec.group)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 

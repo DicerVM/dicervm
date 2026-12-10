@@ -32,6 +32,11 @@ Top level:
 - `dicer cp`, `dicer shell`, `dicer bg ...`, `dicer relaunch`, `dicer ready`:
   shortcuts for the `vm` subcommands of the same name.
 - `dicer secret create|list|update|remove`.
+- `dicer ca init --hostgroup G [--force]` and `dicer ca issue --hostgroup G
+  --host H [--out PREFIX] [--days N]`: create a host group's CA and issue
+  certificates from it. These work on the daemon's state directory
+  (`--state-dir`, default /var/lib/dicer) without contacting the daemon, so
+  they need root. See docs/running.md.
 - `dicer up CONFIG`: run the daemon (see docs/running.md).
 
 `dicer vm` (alias `dicer v`):

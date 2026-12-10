@@ -85,6 +85,11 @@ fn env(addr: SocketAddr) -> Env {
             home: root.join("home"),
             shell: "/bin/sh".into(),
         }),
+        ca: dicer_agent::ca::CaPaths {
+            dir: root.join("usr/local/share/ca-certificates"),
+            bundle: root.join("runner/ca.crt"),
+            update_store: false,
+        },
     };
     let boot = Arc::new(
         Boot::new(BootTarget::Tcp(addr), paths).with_fetch_timeout(Duration::from_secs(5)),
@@ -133,6 +138,7 @@ async fn boot_applies_config_and_runs_userdata_once() {
             "echo \"user=$TARGET_USER home=$HOME\" > {}\necho hello-log\nexit 3\n",
             out.display()
         ),
+        ca_certs: vec![include_str!("data/ca-a.pem").into()],
         ..Default::default()
     };
     *fake.secrets.lock().unwrap() = vec![
@@ -175,6 +181,16 @@ async fn boot_applies_config_and_runs_userdata_once() {
     assert_eq!(mode(&sd), 0o755);
     assert!(!root.join("run/slicer/escape").exists());
     assert_eq!(std::fs::read_dir(&sd).unwrap().count(), 2);
+
+    // CA certificates
+    let cas: Vec<_> = std::fs::read_dir(root.join("usr/local/share/ca-certificates"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(cas.len(), 1);
+    assert!(cas[0].starts_with("dicer-") && cas[0].ends_with(".crt"));
+    assert!(read(root.join("runner/ca.crt")).contains("BEGIN CERTIFICATE"));
 
     // userdata
     assert_eq!(read(&out), "user=tester home=/root\n");
