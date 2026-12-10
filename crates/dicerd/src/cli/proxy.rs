@@ -522,7 +522,7 @@ pub async fn oauth(cmd: OauthCmd) -> anyhow::Result<i32> {
             .await?
         }
     };
-    eprintln!("Logged in. Adopt the JSON below with `dicer proxy secret create --value-file`.");
+    tracing::info!("Logged in; JSON on stdout is for `dicer proxy secret create --value-file`");
     print_json(&out)?;
     Ok(0)
 }
@@ -534,9 +534,11 @@ pub async fn up(a: UpArgs) -> anyhow::Result<i32> {
     } else {
         "info"
     };
+    let filter = std::env::var("DICER_LOG").unwrap_or_else(|_| filter.into());
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(filter)),
         )
         .with_target(false)
         .try_init();

@@ -415,7 +415,7 @@ fn worktree_files(top: &Path) -> anyhow::Result<Vec<cp::TarEntry>> {
     let mut out = vec![];
     for rel in ls_files(top)? {
         let Some(s) = rel.to_str() else {
-            eprintln!("Warning: skipping {}: not UTF-8", rel.to_string_lossy());
+            tracing::warn!("skipping {}: not UTF-8", rel.to_string_lossy());
             continue;
         };
         let abs = top.join(&rel);
@@ -1139,7 +1139,7 @@ async fn ensure_git(c: &Client, host: &str) -> anyhow::Result<()> {
     if guest_sh(c, host, HAS_GIT, &[]).await?.code == 0 {
         return Ok(());
     }
-    eprintln!("Installing git in {host}");
+    tracing::info!("Installing git in {host}");
     let script = r#"set -e
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive

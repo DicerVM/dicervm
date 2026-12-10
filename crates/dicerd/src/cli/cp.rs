@@ -337,7 +337,7 @@ pub(super) async fn upload(
         bail!("tar source must be a directory: {local}");
     }
     if md.is_dir() && !a.recursive && a.mode.is_none() {
-        eprintln!("{local} is a directory; copying recursively");
+        tracing::info!("{local} is a directory; copying recursively");
     }
     // Clean the path so `dir/.` names `dir`, then take its basename.
     let clean: PathBuf = abs.components().collect();

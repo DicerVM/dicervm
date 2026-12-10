@@ -157,7 +157,7 @@ pub async fn run(cmd: ImageCmd) -> anyhow::Result<i32> {
                 match svc.remove_image(img, a.force).await {
                     Ok(()) => println!("Removed {img}"),
                     Err(e) => {
-                        eprintln!("Error: {e:#}");
+                        tracing::error!("{e:#}");
                         code = 1;
                     }
                 }
@@ -189,7 +189,7 @@ pub async fn run(cmd: ImageCmd) -> anyhow::Result<i32> {
                         removed += 1;
                     }
                     Err(e) => {
-                        eprintln!("Error: {e:#}");
+                        tracing::error!("{e:#}");
                         code = 1;
                     }
                 }

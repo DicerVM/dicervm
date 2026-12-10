@@ -277,7 +277,7 @@ async fn pump_frames(res: reqwest::Response) -> anyhow::Result<Option<ExecFrame>
 /// Exit code for a terminal frame; prints its error.
 fn exit_code(f: &ExecFrame) -> i32 {
     if !f.error.is_empty() {
-        eprintln!("Error: {}", f.error);
+        tracing::error!("{}", f.error);
         return if f.exit_code != 0 { f.exit_code } else { 1 };
     }
     f.exit_code

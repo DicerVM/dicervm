@@ -95,7 +95,7 @@ async fn list(conn: &ConnArgs, a: &ListArgs) -> anyhow::Result<i32> {
     };
     let nodes = daemon_nodes(conn).await;
     if let Err(e) = &nodes {
-        eprintln!("Warning: VM states unknown: {e}");
+        tracing::warn!("VM states unknown: {e}");
     }
     let vm_state = |key: &str| -> String {
         match &nodes {
@@ -180,7 +180,7 @@ async fn export_key(conn: &ConnArgs, a: &ExportArgs) -> anyhow::Result<String> {
             }
         }
         Err(e) if a.force => {
-            eprintln!("Warning: cannot check the VM's state: {e}");
+            tracing::warn!("cannot check the VM's state: {e}");
             Ok(a.vm.clone())
         }
         Err(e) => bail!(

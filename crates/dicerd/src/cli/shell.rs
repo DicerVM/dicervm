@@ -76,7 +76,7 @@ pub async fn run(c: &Client, a: &ShellArgs) -> anyhow::Result<i32> {
         q.push(("cwd", cwd));
     }
     let tty = std::io::stdin().is_terminal();
-    eprintln!("Connecting to VM: {host}");
+    tracing::debug!("Connecting to {host}");
     let path = format!("/vm/{}/shell{}", seg(&host), query(q));
     let session = Session {
         tty,
@@ -104,7 +104,7 @@ impl Session<'_> {
         let tty = self.tty;
         let mut ws = c.websocket(path, &[]).await?;
         if tty && self.announce {
-            eprintln!("Connected! Press Ctrl+] to exit.");
+            tracing::info!("Connected (Ctrl+] to exit)");
         }
         let raw = if tty { RawMode::enable() } else { None };
 

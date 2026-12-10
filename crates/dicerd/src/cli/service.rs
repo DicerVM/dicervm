@@ -218,13 +218,13 @@ pub fn run(cmd: &ServiceCmd) -> anyhow::Result<i32> {
     }
     dicerd::store::write_atomic(&path, unit.as_bytes(), 0o644)
         .with_context(|| format!("write {}", path.display()))?;
-    eprintln!("Wrote {}", path.display());
+    tracing::info!("Wrote {}", path.display());
     systemctl(&["daemon-reload"])?;
     let svc = format!("{}.service", a.name);
     // `enable --now` does not restart a running service whose unit was replaced.
     systemctl(&["enable", &svc])?;
     systemctl(&["restart", &svc])?;
-    eprintln!(
+    tracing::info!(
         "Started {svc}. Logs: journalctl -u {} -f --output=cat",
         a.name
     );

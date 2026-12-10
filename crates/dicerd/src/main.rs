@@ -22,8 +22,33 @@ struct Cli {
     /// Connection settings for client commands (ignored by `up`).
     #[command(flatten)]
     conn: cli::client::ConnArgs,
+    /// Log filter, e.g. `debug` or `warn,dicerd=debug` (default: `RUST_LOG`,
+    /// else `info`).
+    #[arg(long, global = true, env = "DICER_LOG")]
+    log_level: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// Logs to stderr. Client commands omit timestamps and module paths.
+fn init_logging(level: Option<&str>, client: bool) {
+    use std::io::IsTerminal;
+    let filter = match level {
+        Some(l) => tracing_subscriber::EnvFilter::new(l),
+        None => tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            // Library crates stay quiet in client commands unless asked.
+            if client { "warn,dicer=info,dicerd=info" } else { "info" }.into()
+        }),
+    };
+    let b = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal());
+    if client {
+        b.without_time().with_target(false).init();
+    } else {
+        b.init();
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -72,6 +97,12 @@ fn main() -> anyhow::Result<()> {
     let args = Cli::parse();
     let cmd = match args.cmd {
         Cmd::Client(cmd) => {
+            if !cli::is_service(&cmd) {
+                init_logging(args.log_level.as_deref(), true);
+            } else if let Some(l) = &args.log_level {
+                // SAFETY: single-threaded here; no runtime has started yet.
+                unsafe { std::env::set_var("DICER_LOG", l) };
+            }
             let code = cli::run(args.conn, cmd);
             use std::io::Write;
             let _ = std::io::stdout().flush();
@@ -79,11 +110,7 @@ fn main() -> anyhow::Result<()> {
         }
         up => up,
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    init_logging(args.log_level.as_deref(), false);
     let Cmd::Up {
         config,
         runtime,

@@ -282,7 +282,7 @@ pub async fn run(c: &Client, spec: &Spec, a: &AgentArgs) -> anyhow::Result<i32> 
         .context("create the VM")?;
     let host = created.hostname.clone();
     let shown = a.name.clone().unwrap_or_else(|| host.clone());
-    eprintln!("Created VM {host} in host group {group}");
+    tracing::info!("Created VM {host} in host group {group}");
 
     let setup = prepare(c, spec, a, &mode, &host, timeout, egress.as_ref());
     let prepared = tokio::select! {
@@ -292,13 +292,13 @@ pub async fn run(c: &Client, spec: &Spec, a: &AgentArgs) -> anyhow::Result<i32> 
                 if a.rm {
                     remove(c, &host, egress.is_some()).await;
                 } else {
-                    eprintln!("The VM is kept for inspection: dicer vm delete {shown}");
+                    tracing::info!("The VM is kept for inspection: dicer vm delete {shown}");
                 }
                 return Err(e);
             }
         },
         _ = tokio::signal::ctrl_c() => {
-            eprintln!("\nInterrupted; deleting {host}");
+            tracing::warn!("Interrupted; deleting {host}");
             remove(c, &host, egress.is_some()).await;
             return Ok(130);
         }
@@ -332,7 +332,7 @@ async fn prepare(
     egress: Option<&Egress<'_>>,
 ) -> anyhow::Result<Prepared> {
     vm::wait_ready(c, host, false, timeout, Duration::from_millis(100)).await?;
-    eprintln!("VM {host} is ready");
+    tracing::info!("VM {host} is ready");
     let home = guest::home(c, host, a.uid).await?;
 
     if let Some(e) = egress {
@@ -340,12 +340,12 @@ async fn prepare(
         egress::add_rules(c, host, spec, e.p, !a.no_install).await?;
         if !a.no_install {
             egress::install_helper(c, host, &e.info, e.ip, &token).await?;
-            eprintln!("Proxy: {} (client {host})", e.ip);
+            tracing::info!("Proxy: {} (client {host})", e.ip);
         }
         if let Ok(d) = c.get::<VmDescription>(&format!("/vm/{}", seg(host))).await
             && d.network.mode != "isolated"
         {
-            eprintln!("Warning: {host} is not in isolated network mode and can bypass the proxy");
+            tracing::warn!("{host} is not in isolated network mode and can bypass the proxy");
         }
     }
 
@@ -359,14 +359,14 @@ async fn prepare(
             0o644,
         )
         .await?;
-        eprintln!("Copied git identity");
+        tracing::info!("Copied git identity");
     }
 
     match egress {
         Some(e) => write_placeholders(c, spec, a, host, &home, &e.cred, true).await?,
         None if a.copy_credentials => copy_credentials(c, spec, a, host, &home).await?,
         None if spec.command.is_some() => {
-            eprintln!("No credentials (see --copy-credentials)")
+            tracing::info!("No credentials (see --copy-credentials)")
         }
         None => {}
     }
@@ -375,7 +375,7 @@ async fn prepare(
         Mode::Copy(d) => copy_workspace(c, a, host, &home, d).await?,
         Mode::Worktree(p) => {
             let r = push_worktree(c, host, p).await?;
-            eprintln!("Pushed worktree {} (branch {})", r.vm_path, r.branch);
+            tracing::info!("Pushed worktree {} (branch {})", r.vm_path, r.branch);
             r.vm_path
         }
         Mode::Provision | Mode::Reattach(_) => home.clone(),
@@ -383,7 +383,7 @@ async fn prepare(
 
     if !a.no_install {
         if let Some(script) = guest::install_script(spec.install, binary(spec)) {
-            eprintln!("Installing {} in {host}", spec.title);
+            tracing::info!("Installing {} in {host}", spec.title);
             guest::sh(c, host, Some(0), &script, &[])
                 .await?
                 .check(&format!("install {}", spec.title))?;
@@ -483,7 +483,7 @@ async fn write_placeholders(
         .await?;
     }
     if fresh {
-        eprintln!("Credentials: {} via proxy", cred.path.display());
+        tracing::info!("Credentials: {} via proxy", cred.path.display());
     }
     Ok(())
 }
@@ -540,9 +540,9 @@ async fn copy_credentials(
         copied.push(format!("~/{rel}"));
     }
     if copied.is_empty() {
-        eprintln!("No {} credentials found", spec.title);
+        tracing::info!("No {} credentials found", spec.title);
     } else {
-        eprintln!("Copied {}", copied.join(", "));
+        tracing::info!("Copied {}", copied.join(", "));
     }
     Ok(())
 }
@@ -573,7 +573,7 @@ fn ignore_patterns(dir: &Path) -> Vec<String> {
             continue;
         }
         if l.starts_with('!') {
-            eprintln!("Ignoring {l:?} in the ignore file: negation is not supported");
+            tracing::info!("Ignoring {l:?} in the ignore file: negation is not supported");
             continue;
         }
         out.push(l.trim_start_matches('/').to_string());
@@ -602,7 +602,7 @@ async fn copy_workspace(
     args.recursive = true;
     args.mode = Some("tar".into());
     args.exclude = ignore_patterns(&abs);
-    eprintln!("Copying {} to {host}:{dest}", abs.display());
+    tracing::info!("Copying {} to {host}:{dest}", abs.display());
     cp::upload(c, &args, host, &format!("{}/.", abs.display()), &dest)
         .await
         .context("copy the workspace")?;
@@ -641,15 +641,15 @@ async fn remove(c: &Client, host: &str, proxied: bool) {
                 seg(&n.hostname)
             );
             match c.delete::<DeleteResponse>(&path).await {
-                Ok(r) if r.error.is_empty() => eprintln!("Deleted VM {host}"),
-                Ok(r) => eprintln!("Deleting VM {host}: {}", r.error),
-                Err(e) => eprintln!("Deleting VM {host}: {e:#}"),
+                Ok(r) if r.error.is_empty() => tracing::info!("Deleted VM {host}"),
+                Ok(r) => tracing::info!("Deleting VM {host}: {}", r.error),
+                Err(e) => tracing::info!("Deleting VM {host}: {e:#}"),
             }
         }
-        Err(e) => eprintln!("Deleting VM {host}: {e:#}"),
+        Err(e) => tracing::info!("Deleting VM {host}: {e:#}"),
     }
     if proxied && let Err(e) = egress::delete_client(c, host).await {
-        eprintln!("Deleting proxy client {host}: {e:#}");
+        tracing::info!("Deleting proxy client {host}: {e:#}");
     }
 }
 
@@ -713,7 +713,7 @@ async fn reattach(
                 }
             }
             Ok(false) => {}
-            Err(e) => eprintln!("Warning: the egress proxy is not reachable: {e:#}"),
+            Err(e) => tracing::warn!("the egress proxy is not reachable: {e:#}"),
         }
     }
     if a.tmux == Tmux::Remote && !a.no_install {

@@ -16,6 +16,15 @@ The URL may be a Unix socket path (`/run/dicer.sock`, `./api.sock`,
 `unix:///run/dicer.sock`). The daemon does not check tokens on a Unix socket.
 https URLs are not supported yet.
 
+## Logging
+
+Status messages go to stderr through `tracing`, with a level (`INFO`,
+`WARN`, `ERROR`) and no timestamps. Command output (tables, hostnames,
+tokens) goes to stdout. `--log-level` takes a filter such as `debug` or
+`warn`; without it `DICER_LOG`, then `RUST_LOG`, is used, and the default
+shows the client's info messages and warnings from everything else.
+`dicer up` and `dicer proxy up` log with timestamps.
+
 ## VM references
 
 Wherever a command takes a VM, it accepts either the hostname (`sbox-1`) or a

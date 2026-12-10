@@ -125,8 +125,8 @@ pub async fn obtain(
         (f.to_path_buf(), None)
     } else if o.adopt_host {
         let f = home()?.join(p.host_file);
-        eprintln!(
-            "Warning: adopting {}; once the proxy refreshes it, {} on this host must log in again",
+        tracing::warn!(
+            "adopting {}; once the proxy refreshes it, {} on this host must log in again",
             f.display(),
             spec.title
         );
@@ -181,7 +181,7 @@ fn have(program: &str) -> bool {
 }
 
 async fn run_login(program: &str, args: &[&str], env: (&str, &Path)) -> anyhow::Result<()> {
-    eprintln!(
+    tracing::info!(
         "Running {}={} {program} {}",
         env.0,
         env.1.display(),

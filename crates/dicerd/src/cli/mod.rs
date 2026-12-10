@@ -169,6 +169,11 @@ pub enum VmCmd {
 }
 
 /// Run a client command and return the process exit code.
+/// Long-running commands that set up their own (timestamped) logging.
+pub fn is_service(cmd: &Command) -> bool {
+    matches!(cmd, Command::Proxy(proxy::ProxyCmd::Up(_)))
+}
+
 pub fn run(conn: ConnArgs, cmd: Command) -> i32 {
     // Exit quietly when stdout is a closed pipe (`dicer ls | head`).
     // SAFETY: restoring the default disposition installs no handler.
@@ -181,7 +186,7 @@ pub fn run(conn: ConnArgs, cmd: Command) -> i32 {
     let rt = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("Error: {e}");
+            tracing::error!("{e}");
             return 1;
         }
     };
@@ -191,7 +196,7 @@ pub fn run(conn: ConnArgs, cmd: Command) -> i32 {
     match res {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("Error: {e:#}");
+            tracing::error!("{e:#}");
             1
         }
     }

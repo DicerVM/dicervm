@@ -93,7 +93,7 @@ pub async fn adopt(
         c.send(c.request(Method::POST, "/proxy/v1/secrets").json(&body))
             .await
             .with_context(|| format!("store proxy secret {name}"))?;
-        eprintln!("Stored proxy secret {name} ({}) for {host}", p.secret_type);
+        tracing::info!("Stored proxy secret {name} ({}) for {host}", p.secret_type);
     }
     cred.mark_adopted()
 }

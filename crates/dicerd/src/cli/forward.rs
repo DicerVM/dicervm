@@ -180,7 +180,7 @@ pub async fn run(c: &Client, a: &ForwardArgs) -> anyhow::Result<i32> {
                 let conn = match l.accept().await {
                     Ok(conn) => conn,
                     Err(e) => {
-                        eprintln!("accept: {e}");
+                        tracing::info!("accept: {e}");
                         continue;
                     }
                 };
@@ -188,7 +188,7 @@ pub async fn run(c: &Client, a: &ForwardArgs) -> anyhow::Result<i32> {
                     (c.clone(), host.clone(), upstream.clone(), id.clone());
                 tokio::spawn(async move {
                     if let Err(e) = tunnel(&c, &host, &upstream, &id, conn).await {
-                        eprintln!("forward to {upstream}: {e:#}");
+                        tracing::info!("forward to {upstream}: {e:#}");
                     }
                 });
             }
