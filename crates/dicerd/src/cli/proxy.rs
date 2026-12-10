@@ -30,6 +30,48 @@ pub enum ProxyCmd {
     /// Manage upstream credentials the proxy injects.
     #[command(subcommand, visible_alias = "secrets")]
     Secret(SecretCmd),
+    /// Log in on this host and print credentials to adopt with
+    /// `secret create --value-file` (no daemon needed).
+    #[command(subcommand)]
+    Oauth(OauthCmd),
+}
+
+#[derive(Subcommand)]
+pub enum OauthCmd {
+    /// xAI (Grok): browser login with PKCE and a callback on 127.0.0.1;
+    /// prints JSON for `--type oauth-xai`.
+    Xai(XaiArgs),
+    /// GitHub App user token through the device flow; prints JSON for
+    /// `--type github-app-user`.
+    GithubAppUser(GithubAppUserArgs),
+}
+
+#[derive(Args)]
+pub struct XaiArgs {
+    /// Port of the local callback server (http://127.0.0.1:PORT/callback).
+    #[arg(long, default_value_t = 56121)]
+    pub port: u16,
+    /// OAuth client id (default: the public Grok CLI client).
+    #[arg(long, default_value = dicer_proxy::oauth::xai::CLIENT_ID)]
+    pub client_id: String,
+    /// OIDC issuer; endpoints come from its discovery document.
+    #[arg(long, default_value = dicer_proxy::oauth::xai::ISSUER)]
+    pub issuer: String,
+    #[arg(long, default_value = dicer_proxy::oauth::xai::SCOPE)]
+    pub scope: String,
+}
+
+#[derive(Args)]
+pub struct GithubAppUserArgs {
+    /// The GitHub App's client id (device flow must be enabled).
+    #[arg(long)]
+    pub client_id: String,
+    /// GitHub, or a GitHub Enterprise Server URL.
+    #[arg(long, default_value = "https://github.com")]
+    pub github_url: String,
+    /// OAuth scope (GitHub Apps normally use none).
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
 #[derive(Args)]
@@ -162,8 +204,10 @@ pub struct SecretArgs {
     /// Host the secret may be sent to (exact, *.suffix or *).
     #[arg(long)]
     pub host: String,
-    /// bearer (default) or basic (value user:pass); the OAuth types are not
-    /// supported yet.
+    /// bearer (default), basic (value user:pass), oauth-claude,
+    /// oauth-codex, oauth-github-copilot, oauth-xai, oauth-client-creds,
+    /// github-app-user or github-app. The adopted types take the JSON
+    /// (github-app: YAML or JSON) documented in docs/proxy.md.
     #[arg(long = "type", default_value = "bearer")]
     pub kind: String,
     #[arg(long, conflicts_with = "value_file")]
@@ -195,6 +239,10 @@ struct SecretInfo {
     #[serde(rename = "type", default)]
     kind: String,
     created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adopted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refreshed_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,7 +287,7 @@ async fn send_json(
 
 pub async fn run(c: &Client, cmd: ProxyCmd) -> anyhow::Result<i32> {
     match cmd {
-        ProxyCmd::Up(_) => unreachable!("handled before connecting"),
+        ProxyCmd::Up(_) | ProxyCmd::Oauth(_) => unreachable!("handled before connecting"),
         ProxyCmd::Client(ClientCmd::Create { name, token }) => {
             let mut body = json!({ "name": name });
             if let Some(t) = token {
@@ -416,10 +464,11 @@ pub async fn run(c: &Client, cmd: ProxyCmd) -> anyhow::Result<i32> {
                             },
                             s.host.clone(),
                             s.created_at.clone(),
+                            expires(&s.refreshed_at).unwrap_or("-").to_string(),
                         ]
                     })
                     .collect();
-                table(&["NAME", "TYPE", "HOST", "CREATED"], &rows);
+                table(&["NAME", "TYPE", "HOST", "CREATED", "REFRESHED"], &rows);
             }
         }
         ProxyCmd::Secret(SecretCmd::Delete { name }) => {
@@ -428,6 +477,54 @@ pub async fn run(c: &Client, cmd: ProxyCmd) -> anyhow::Result<i32> {
             println!("Secret {name} deleted");
         }
     }
+    Ok(0)
+}
+
+/// `dicer proxy oauth ...`: runs a login on this host and prints the
+/// adoptable JSON on stdout. Prompts go to stderr.
+pub async fn oauth(cmd: OauthCmd) -> anyhow::Result<i32> {
+    let out = match cmd {
+        OauthCmd::Xai(a) => {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            // A detached thread: the process exits without waiting for it.
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lines() {
+                    let Ok(line) = line else { break };
+                    if tx.blocking_send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            let o = dicer_proxy::login::XaiLogin {
+                port: a.port,
+                client_id: a.client_id,
+                issuer: a.issuer,
+                scope: a.scope,
+            };
+            let port = o.port;
+            dicer_proxy::login::xai(&o, rx, |url| {
+                eprintln!("Open this URL in a browser to log in to xAI:\n\n  {url}\n");
+                eprintln!(
+                    "Waiting for the redirect to http://127.0.0.1:{port}/callback. If it cannot reach this host, paste the code or the full redirect URL here and press Enter."
+                );
+            })
+            .await?
+        }
+        OauthCmd::GithubAppUser(a) => {
+            let o = dicer_proxy::login::DeviceLogin {
+                client_id: a.client_id,
+                github_url: a.github_url,
+                scope: a.scope,
+            };
+            dicer_proxy::login::github_app_user(&o, |uri, code| {
+                eprintln!("Open {uri} and enter the code {code}");
+                eprintln!("Waiting for the login to be approved...");
+            })
+            .await?
+        }
+    };
+    eprintln!("Logged in. Adopt the JSON below with `dicer proxy secret create --value-file`.");
+    print_json(&out)?;
     Ok(0)
 }
 

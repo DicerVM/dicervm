@@ -37,6 +37,10 @@ aes-gcm = "0.10"
 sha2 = "0.10"
 ipnet = "2"
 rtnetlink = "0.20"
+form_urlencoded = "1"
+url = "2"
+jsonwebtoken = "9"
+serde_norway = "0.9"
 
 [dev-dependencies]
 tempfile.workspace = true

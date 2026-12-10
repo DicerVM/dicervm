@@ -6,7 +6,7 @@ use crate::{
     Mode,
     egress::{Egress, EgressError},
     rules::{self, normalize_host},
-    secret::RequestInfo,
+    secret::{Injection, RequestInfo},
     state::Store,
     tls::{self, LeafCache},
 };
@@ -508,14 +508,15 @@ async fn forward(
             method: &method,
             path: &path,
         };
-        match kind.authorization(&info).await {
-            Ok(v) => {
-                parts.headers.insert(header::AUTHORIZATION, v);
-            }
+        match kind.inject(&info).await {
+            Ok(inj) => apply(&mut parts.headers, inj),
             Err(e) => {
                 line.deny(sh.mode, "secret-error");
-                tracing::warn!("secret {name}: {e:#}");
-                return full(StatusCode::BAD_GATEWAY, "credential unavailable");
+                tracing::warn!("secret {name}: credential unavailable: {e:#}");
+                return full(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("credential unavailable (secret {name}); see the proxy log"),
+                );
             }
         }
     }
@@ -550,6 +551,35 @@ async fn forward(
             }
             info!("error {}{secret_field} error=\"{msg}\"", line.fields());
             full(StatusCode::BAD_GATEWAY, &format!("upstream error: {msg}"))
+        }
+    }
+}
+
+/// Adds a secret's headers to an outgoing request.
+fn apply(h: &mut HeaderMap, inj: Injection) {
+    for n in inj.remove {
+        h.remove(n);
+    }
+    h.insert(header::AUTHORIZATION, inj.authorization);
+    for (n, v) in inj.set {
+        h.insert(n, v);
+    }
+    for (n, item) in inj.ensure_item {
+        let present: Vec<String> = h
+            .get_all(&n)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .map(|x| x.trim().to_string())
+            .filter(|x| !x.is_empty())
+            .collect();
+        if present.iter().any(|x| x.eq_ignore_ascii_case(item)) {
+            continue;
+        }
+        let mut all = present;
+        all.push(item.to_string());
+        if let Ok(v) = HeaderValue::from_str(&all.join(",")) {
+            h.insert(n, v);
         }
     }
 }
@@ -608,6 +638,36 @@ mod tests {
             HeaderValue::from_str(&format!("Basic {}", B64.encode("proxy:"))).unwrap(),
         );
         assert_eq!(proxy_token(&h), None);
+    }
+
+    #[test]
+    fn injection() {
+        let mut h = HeaderMap::new();
+        h.insert("x-api-key", HeaderValue::from_static("dummy"));
+        h.insert("anthropic-beta", HeaderValue::from_static("a-1, b-2"));
+        h.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer guest"),
+        );
+        let mut inj = Injection::authorization(HeaderValue::from_static("Bearer real"));
+        inj.remove = vec![HeaderName::from_static("x-api-key")];
+        inj.set = vec![(
+            HeaderName::from_static("chatgpt-account-id"),
+            HeaderValue::from_static("acc"),
+        )];
+        inj.ensure_item = vec![
+            (HeaderName::from_static("anthropic-beta"), "oauth-1"),
+            (HeaderName::from_static("x-list"), "one"),
+        ];
+        apply(&mut h, inj.clone());
+        assert_eq!(h["authorization"], "Bearer real");
+        assert!(!h.contains_key("x-api-key"));
+        assert_eq!(h["chatgpt-account-id"], "acc");
+        assert_eq!(h["anthropic-beta"], "a-1,b-2,oauth-1");
+        assert_eq!(h["x-list"], "one");
+        // Already present: unchanged.
+        apply(&mut h, inj);
+        assert_eq!(h["anthropic-beta"], "a-1,b-2,oauth-1");
     }
 
     #[test]

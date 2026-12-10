@@ -9,7 +9,9 @@
 
 pub mod admin;
 pub mod egress;
+pub mod login;
 pub mod netdev;
+pub mod oauth;
 pub mod rules;
 pub mod seal;
 pub mod secret;

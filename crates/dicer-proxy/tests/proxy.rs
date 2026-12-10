@@ -779,7 +779,13 @@ async fn admin_api_status_codes() {
     );
     let (s, v) = a("POST", "/proxy/v1/secrets", Some(json!({"name": "c", "host": "api.anthropic.com", "type": "oauth-claude", "value": "{}"}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
-    assert!(v["error"].as_str().unwrap().contains("not supported yet"));
+    assert!(
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("oauth-claude: no refreshToken"),
+        "{v}"
+    );
     assert_eq!(
         a(
             "POST",
@@ -981,4 +987,283 @@ async fn state_survives_restart_and_wrong_key_fails() {
             .is_err()
     );
     assert!(!e.dir.join("proxy/mk").exists());
+}
+
+// ---------- adopted (OAuth / GitHub App) secrets ----------
+
+type TokenHandler = dyn Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync;
+
+/// A mock token / GitHub API server: `f(method, path, params)`, where
+/// params is the JSON or form body as a JSON object.
+async fn token_server(
+    f: impl Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let f: Arc<TokenHandler> = Arc::new(f);
+    let c = calls.clone();
+    let app =
+        axum::Router::new().fallback(move |method: hyper::Method, uri: hyper::Uri, body: Bytes| {
+            let (f, c) = (f.clone(), c.clone());
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                let text = String::from_utf8_lossy(&body).into_owned();
+                let params = serde_json::from_str::<Value>(&text).unwrap_or_else(|_| {
+                    Value::Object(
+                        text.split('&')
+                            .filter_map(|kv| kv.split_once('='))
+                            .map(|(k, v)| (k.to_string(), Value::String(v.to_string())))
+                            .collect(),
+                    )
+                });
+                let (s, v) = f(method.as_str(), uri.path(), &params);
+                (
+                    StatusCode::from_u16(s).unwrap(),
+                    [("content-type", "application/json")],
+                    v.to_string(),
+                )
+            }
+        });
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(l, app).await;
+    });
+    (url, calls)
+}
+
+async fn create_secret(e: &Env, body: Value) {
+    let (s, v) = admin(&e.p().admin_socket, "POST", "/proxy/v1/secrets", Some(body)).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+}
+
+async fn send_with(tx: &mut Sender, path: &str, headers: &[(&str, &str)]) -> (u16, Value) {
+    let mut b = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", "localhost");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let res = tx
+        .send_request(b.body(Full::new(Bytes::new())).unwrap())
+        .await
+        .unwrap();
+    let s = res.status().as_u16();
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        s,
+        serde_json::from_slice(&body)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into())),
+    )
+}
+
+async fn wait_refreshed(e: &Env, name: &str) -> Value {
+    for _ in 0..100 {
+        let (_, list) = admin(&e.p().admin_socket, "GET", "/proxy/v1/secrets", None).await;
+        let s = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap()
+            .clone();
+        if s["refreshed_at"] != "0001-01-01T00:00:00Z" {
+            return s;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("secret {name} was not refreshed");
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopted_secrets_refresh_and_inject() {
+    let mut e = env().await;
+    let port = e.up.https.port();
+    let token = create_client(&e, "oauth-1").await;
+
+    // Claude: rotating refresh tokens.
+    let (claude_url, claude_calls) = token_server(|m, p, params| {
+        assert_eq!((m, p), ("POST", "/v1/oauth/token"));
+        assert_eq!(params["grant_type"], "refresh_token");
+        assert_eq!(params["client_id"], "9d1c250a-e61b-44d9-88ed-5944d1962f5e");
+        let n: u32 = params["refresh_token"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("claude-rt-")
+            .parse()
+            .unwrap();
+        (
+            200,
+            json!({"access_token": format!("claude-at-{}", n + 1), "refresh_token": format!("claude-rt-{}", n + 1), "expires_in": 3600}),
+        )
+    })
+    .await;
+    // Expires within the refresh margin.
+    let soon = now_ms() + 60_000;
+    create_secret(
+        &e,
+        json!({"name": "claude", "host": "localhost", "type": "oauth-claude", "value": json!({
+            "claudeAiOauth": {"accessToken": "claude-at-0", "refreshToken": "claude-rt-0", "expiresAt": soon, "scopes": ["user:inference"]},
+            "token_endpoint": format!("{claude_url}/v1/oauth/token"),
+        }).to_string()}),
+    )
+    .await;
+    allow(&e, json!({"client": "oauth-1", "host": "localhost", "ports": [port], "secret": "claude", "paths": ["/v1/messages"]})).await;
+    // Refreshed in the background, before any request.
+    let info = wait_refreshed(&e, "claude").await;
+    assert_ne!(info["adopted_at"], "0001-01-01T00:00:00Z");
+    assert_eq!(info["type"], "oauth-claude");
+
+    // Codex: no known expiry, so no refresh; account header injected.
+    create_secret(
+        &e,
+        json!({"name": "codex", "host": "localhost", "type": "oauth-codex", "value": r#"{"tokens":{"access_token":"codex-at","refresh_token":"codex-rt","account_id":"acct-1"}}"#}),
+    )
+    .await;
+    allow(&e, json!({"client": "oauth-1", "host": "localhost", "ports": [port], "secret": "codex", "paths": ["/backend-api/*"]})).await;
+
+    // xAI whose refresh token was revoked.
+    let (xai_url, _) = token_server(|_, _, _| {
+        (
+            400,
+            json!({"error": "invalid_grant", "error_description": "token revoked"}),
+        )
+    })
+    .await;
+    create_secret(
+        &e,
+        json!({"name": "grok", "host": "localhost", "type": "oauth-xai", "value": json!({
+            "access_token": "xai-at-secret", "refresh_token": "xai-rt-secret",
+            "expires_at": "2020-01-01T00:00:00Z", "token_endpoint": format!("{xai_url}/oauth2/token"),
+        }).to_string()}),
+    )
+    .await;
+    allow(&e, json!({"client": "oauth-1", "host": "localhost", "ports": [port], "secret": "grok", "paths": ["/xai"]})).await;
+
+    // GitHub App: installation found from the repository in the path.
+    let (gh_url, gh_calls) = token_server(|m, p, _| match (m, p) {
+        ("GET", "/repos/acme/widgets/installation") => (200, json!({"id": 77})),
+        ("POST", "/app/installations/77/access_tokens") => (
+            201,
+            json!({"token": "ghs_installation77", "expires_at": "2099-01-01T00:00:00Z"}),
+        ),
+        other => panic!("unexpected {other:?}"),
+    })
+    .await;
+    let key = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/github-app-test-key.pem");
+    create_secret(
+        &e,
+        json!({"name": "app", "host": "localhost", "type": "github-app", "value": format!(
+            "app_id: 99\nprivate_key_file: {}\napi_endpoint: {gh_url}\n", key.display()
+        )}),
+    )
+    .await;
+    allow(&e, json!({"client": "oauth-1", "host": "localhost", "ports": [port], "secret": "app", "paths": ["/acme/*"]})).await;
+
+    let mut tx = https_session(&e, true, "localhost", port, &token)
+        .await
+        .unwrap();
+    let (s, v) = send_with(
+        &mut tx,
+        "/v1/messages",
+        &[
+            ("authorization", "Bearer placeholder"),
+            ("x-api-key", "sk-ant-placeholder"),
+            ("anthropic-beta", "fine-grained-tool-streaming-2025-05-14"),
+        ],
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(v["headers"]["authorization"], "Bearer claude-at-1");
+    assert!(v["headers"].get("x-api-key").is_none());
+    assert_eq!(
+        v["headers"]["anthropic-beta"],
+        "fine-grained-tool-streaming-2025-05-14,oauth-2025-04-20"
+    );
+    assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
+
+    let (s, v) = send_with(&mut tx, "/backend-api/codex/responses", &[]).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["headers"]["authorization"], "Bearer codex-at");
+    assert_eq!(v["headers"]["chatgpt-account-id"], "acct-1");
+
+    let (s, v) = send_with(
+        &mut tx,
+        "/acme/widgets.git/info/refs?service=git-upload-pack",
+        &[],
+    )
+    .await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        v["headers"]["authorization"],
+        format!("Basic {}", B64.encode("x-access-token:ghs_installation77"))
+    );
+    let (s, _) = send_with(&mut tx, "/acme/widgets.git/git-upload-pack", &[]).await;
+    assert_eq!(s, 200);
+    assert_eq!(
+        gh_calls.load(Ordering::SeqCst),
+        2,
+        "installation and token are cached"
+    );
+
+    // A failed refresh: 502 for the guest, a clear log line, no tokens.
+    let hits = e.up.hits.load(Ordering::SeqCst);
+    let (s, v) = send_with(&mut tx, "/xai", &[]).await;
+    assert_eq!(s, 502);
+    assert!(
+        v.as_str().unwrap().contains("credential unavailable"),
+        "{v}"
+    );
+    assert_eq!(
+        e.up.hits.load(Ordering::SeqCst),
+        hits,
+        "nothing sent upstream"
+    );
+    let logs = log_text();
+    assert!(logs.contains("reason=secret-error"));
+    assert!(
+        logs.lines().any(|l| l.contains("secret grok")
+            && l.contains("oauth-xai token refresh failed")
+            && l.contains("400 Bad Request: invalid_grant (token revoked)")),
+        "{logs}"
+    );
+    for t in [
+        "xai-at-secret",
+        "xai-rt-secret",
+        "claude-at-1",
+        "claude-rt-1",
+        "ghs_installation77",
+        "codex-rt",
+    ] {
+        assert!(!logs.contains(t), "{t} leaked into the logs");
+    }
+    // The sealed state never shows the material in the clear.
+    let state = std::fs::read(e.dir.join("proxy/state.json")).unwrap();
+    assert!(!String::from_utf8_lossy(&state).contains("claude-rt-1"));
+
+    // After a restart the rotated tokens are used without another refresh.
+    drop(tx);
+    e.proxy.take().unwrap().shutdown().await;
+    let (c, k, root) = make_ca("group-ca-oauth");
+    e.group_root = root;
+    e.proxy = Some(
+        dicer_proxy::start(config(&e.dir, &(c, k), &e.up, Mode::Strict, &[]))
+            .await
+            .unwrap(),
+    );
+    let mut tx = https_session(&e, true, "localhost", port, &token)
+        .await
+        .unwrap();
+    let (s, v) = send_with(&mut tx, "/v1/messages", &[]).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["headers"]["authorization"], "Bearer claude-at-1");
+    assert_eq!(v["headers"]["anthropic-beta"], "oauth-2025-04-20");
+    assert_eq!(claude_calls.load(Ordering::SeqCst), 1);
 }
