@@ -1,11 +1,11 @@
 # SDK compatibility suites (tests/compat-go and tests/compat-ts) against a
 # dicerd started with the `local` runtime.
-#
-# PROVISIONAL: the daemon command line (`dicer up --runtime local`, the
-# config at examples/local.yaml, --state-dir and the token path under it)
-# is not final. Update this file when the daemon CLI settles.
+# The local runtime runs each "VM" as an in-process agent on the runner, so
+# checks that need a real guest are skipped (DICER_RUNTIME=local).
 name: compat
 on:
+  push:
+  pull_request:
   workflow_dispatch:
 jobs:
   compat:
@@ -14,6 +14,7 @@ jobs:
       SLICER_URL: http://127.0.0.1:8080
       SLICER_HOST_GROUP: sbox
       DICER_RUNTIME: local
+      DICER_LIFECYCLE: "1"
       STATE_DIR: /tmp/dicer-state
     steps:
       - uses: actions/checkout@v4
@@ -27,14 +28,14 @@ jobs:
         with:
           node-version: 22
 
+      - run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Build dicerd
         run: cargo build --release -p dicerd
 
-      # Provisional flags, see the comment at the top.
       - name: Start daemon
         run: |
           mkdir -p "$STATE_DIR" "$RUNNER_TEMP/dicer-run" "$RUNNER_TEMP/dicer-log"
-          sudo -E ./target/release/dicer up --runtime local \
+          ./target/release/dicer up --runtime local \
             --state-dir "$STATE_DIR" \
             --run-dir "$RUNNER_TEMP/dicer-run" \
             --log-dir "$RUNNER_TEMP/dicer-log" \
@@ -44,7 +45,7 @@ jobs:
             sleep 1
           done
           curl -fsS "$SLICER_URL/healthz"
-          token="$(sudo cat "$STATE_DIR/auth/token")"
+          token="$(cat "$STATE_DIR/auth/token")"
           echo "::add-mask::$token"
           echo "SLICER_TOKEN=$token" >> "$GITHUB_ENV"
 
