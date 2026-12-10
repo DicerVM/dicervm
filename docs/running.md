@@ -111,6 +111,39 @@ example `dicer vm exec vm-1 --uid 0 -- dicer-agent ca list`. `ca install`
 without files fetches the group's CAs from the host again. Restart
 long-running programs after a change so they reload the trust store.
 
+## Allow and drop rules
+
+A host group's `network.allow` and `network.drop` lists (and the per-VM
+overrides of `dicer vm add --allow/--drop`, `POST /vm/add`'s `network`) limit
+where VMs may connect. Each entry is a CIDR or an address, optionally with a
+destination port: `10.0.0.0/8`, `1.2.3.4`, `192.168.222.1:3128` or
+`10.0.0.0/8:443`. A port matches both TCP and UDP.
+
+```yaml
+config:
+  host_groups:
+    - name: sbox
+      network:
+        mode: isolated
+        drop: ["0.0.0.0/0"]
+        allow: ["192.168.222.1:3128", "192.168.222.1:3129"]
+```
+
+With only `drop`, everything else is allowed. With `allow`, everything not
+allowed is dropped; DNS (TCP and UDP port 53) to the group's `dns_servers`
+stays allowed unless a `drop` entry matches it. Where entries overlap, the
+more specific one wins: a longer prefix beats a shorter one, and at the same
+prefix an entry with a port beats one without (and `drop` beats `allow`). So
+the example above lets VMs reach only ports 3128 and 3129 of 192.168.222.1,
+and `allow: [10.0.0.0/8]` with `drop: [10.1.0.0/16]` keeps 10.1.0.0/16 out.
+
+The rules are enforced on the host in the `ip dicer` nftables table: in a
+`vm-<tap>` chain for traffic the host forwards, and in `vm-<tap>-in` for
+traffic to the host's own addresses (such as a proxy bound to a dummy
+interface). `dicer vm describe` (`GET /vm/{hostname}`) shows the effective
+lists, with addresses as `1.2.3.4/32` and ports as `1.2.3.4/32:3128`. The
+lists are not applied in macvtap mode.
+
 ## Macvtap networking
 
 `network.mode: macvtap` puts a host group's VMs directly on the LAN of a host
