@@ -1,0 +1,61 @@
+# SDK compatibility suites (tests/compat-go and tests/compat-ts) against a
+# dicerd started with the `local` runtime.
+#
+# PROVISIONAL: the daemon command line (`dicer up --runtime local`, the
+# config at examples/local.yaml, --state-dir and the token path under it)
+# is not final. Update this file when the daemon CLI settles.
+name: compat
+on:
+  workflow_dispatch:
+jobs:
+  compat:
+    runs-on: ubuntu-latest
+    env:
+      SLICER_URL: http://127.0.0.1:8080
+      SLICER_HOST_GROUP: sbox
+      DICER_RUNTIME: local
+      STATE_DIR: /tmp/dicer-state
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tests/compat-go/go.mod
+          cache-dependency-path: tests/compat-go/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build dicerd
+        run: cargo build --release -p dicerd
+
+      # Provisional flags, see the comment at the top.
+      - name: Start daemon
+        run: |
+          mkdir -p "$STATE_DIR" "$RUNNER_TEMP/dicer-run" "$RUNNER_TEMP/dicer-log"
+          sudo -E ./target/release/dicer up --runtime local \
+            --state-dir "$STATE_DIR" \
+            --run-dir "$RUNNER_TEMP/dicer-run" \
+            --log-dir "$RUNNER_TEMP/dicer-log" \
+            examples/local.yaml > "$RUNNER_TEMP/dicerd.log" 2>&1 &
+          for i in $(seq 1 60); do
+            curl -fsS "$SLICER_URL/healthz" >/dev/null && break
+            sleep 1
+          done
+          curl -fsS "$SLICER_URL/healthz"
+          token="$(sudo cat "$STATE_DIR/auth/token")"
+          echo "::add-mask::$token"
+          echo "SLICER_TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Go SDK suite
+        working-directory: tests/compat-go
+        run: go test -v -count=1 -timeout 30m ./...
+
+      - name: TypeScript SDK suite
+        if: ${{ !cancelled() }}
+        run: tests/compat-ts/run.sh
+
+      - name: Daemon log
+        if: ${{ always() }}
+        run: cat "$RUNNER_TEMP/dicerd.log" || true
