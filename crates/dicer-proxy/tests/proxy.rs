@@ -1054,6 +1054,7 @@ async fn send_with(tx: &mut Sender, path: &str, headers: &[(&str, &str)]) -> (u1
     for (k, v) in headers {
         b = b.header(*k, *v);
     }
+    tx.ready().await.unwrap();
     let res = tx
         .send_request(b.body(Full::new(Bytes::new())).unwrap())
         .await
