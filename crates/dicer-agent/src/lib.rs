@@ -4,6 +4,7 @@
 //! API under `/v1`. The daemon proxies `/vm/{hostname}/<x>` to `/v1/<x>`.
 
 pub mod bg;
+pub mod boot;
 pub mod cp;
 pub mod error;
 pub mod exec;
@@ -39,6 +40,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/fs/remove", axum::routing::delete(fs::remove))
         .route("/v1/fs/watch", get(fs::watch))
         .route("/v1/shell", get(shell::shell))
+        .route("/v1/secrets/sync", post(boot::sync_handler))
         .route("/v1/forward", get(forward::forward))
         .with_state(state)
 }

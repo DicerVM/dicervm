@@ -521,6 +521,7 @@ dependencies = [
  "futures",
  "globset",
  "hex",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "nix 0.32.0",
