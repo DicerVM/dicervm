@@ -278,6 +278,7 @@ async fn admin(sock: &Path, method: &str, path: &str, body: Option<Value>) -> (S
             body.map(|b| b.to_string()).unwrap_or_default(),
         )))
         .unwrap();
+    tx.ready().await.unwrap();
     let res = tx.send_request(req).await.unwrap();
     let status = res.status();
     let b = res.into_body().collect().await.unwrap().to_bytes();
@@ -398,6 +399,9 @@ async fn send(tx: &mut Sender, method: &str, path: &str, auth: Option<&str>) -> 
     if let Some(a) = auth {
         b = b.header("authorization", a);
     }
+    // On a reused keep-alive connection, wait until hyper has finished with
+    // the previous response before sending the next request.
+    tx.ready().await.unwrap();
     let res = tx
         .send_request(b.body(Full::new(Bytes::new())).unwrap())
         .await
@@ -428,6 +432,9 @@ async fn plain_get(e: &Env, url: &str, token: Option<&str>, auth: Option<&str>) 
     if let Some(a) = auth {
         b = b.header("authorization", a);
     }
+    // On a reused keep-alive connection, wait until hyper has finished with
+    // the previous response before sending the next request.
+    tx.ready().await.unwrap();
     let res = tx
         .send_request(b.body(Full::new(Bytes::new())).unwrap())
         .await
