@@ -1,0 +1,23 @@
+[package]
+name = "dicer-image"
+description = "DicerVM containerd image pull and devmapper root disks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+containerd-client = "0.9"
+tonic = "0.14"
+oci-spec = { version = "0.8", default-features = false, features = ["image"] }
+sha2 = "0.10"
+tar = "0.4"
+flate2 = "1"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile.workspace = true
