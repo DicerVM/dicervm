@@ -5,6 +5,7 @@
 //! behaviour, so that unmodified SDK clients can talk to DicerVM.
 //! See `docs/api-contract.md` for the full contract.
 
+pub mod boot;
 pub mod commit;
 pub mod cp;
 pub mod duration;
