@@ -10,9 +10,18 @@ use dicerd::{
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
+mod cli;
+
 #[derive(Parser)]
-#[command(name = "dicer", version, about = "DicerVM daemon")]
+#[command(
+    name = "dicer",
+    version,
+    about = "DicerVM: Firecracker microVMs with a SlicerVM-compatible API"
+)]
 struct Cli {
+    /// Connection settings for client commands (ignored by `up`).
+    #[command(flatten)]
+    conn: cli::client::ConnArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -25,6 +34,8 @@ enum RuntimeKind {
     Local,
 }
 
+/// The variants differ a lot in size; the enum is parsed once.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the daemon.
@@ -49,9 +60,21 @@ enum Cmd {
         )]
         containerd: PathBuf,
     },
+    #[command(flatten)]
+    Client(cli::Command),
 }
 
 fn main() -> anyhow::Result<()> {
+    let args = Cli::parse();
+    let cmd = match args.cmd {
+        Cmd::Client(cmd) => {
+            let code = cli::run(args.conn, cmd);
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            std::process::exit(code);
+        }
+        up => up,
+    };
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -65,7 +88,10 @@ fn main() -> anyhow::Result<()> {
         log_dir,
         firecracker,
         containerd,
-    } = Cli::parse().cmd;
+    } = cmd
+    else {
+        unreachable!()
+    };
     tokio::runtime::Runtime::new()?.block_on(async move {
         let cfg = Config::load(&config)?;
         let paths = Paths {

@@ -1,0 +1,248 @@
+//! The `dicer` command-line client. It mirrors the SlicerVM `slicer` command
+//! tree and talks to the daemon over its REST API.
+
+pub mod client;
+mod commit;
+mod cp;
+mod exec;
+mod forward;
+mod output;
+mod route;
+mod secret;
+mod shell;
+mod vm;
+
+use clap::{Args, Subcommand};
+use client::{Client, ConnArgs};
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Show the client and daemon versions.
+    Info(JsonFlag),
+    /// Show the client version, and the daemon version when it is reachable.
+    Version,
+    /// Manage VMs.
+    #[command(subcommand, visible_alias = "v")]
+    Vm(VmCmd),
+    /// List VMs (shortcut for `vm list`).
+    Ls(vm::ListArgs),
+    /// Copy files to or from a VM (shortcut for `vm cp`).
+    Cp(cp::CpArgs),
+    /// Open an interactive shell in a VM (shortcut for `vm shell`).
+    Shell(shell::ShellArgs),
+    /// Background commands (shortcut for `vm bg`).
+    #[command(subcommand)]
+    Bg(exec::BgCmd),
+    /// Start a stopped persistent VM again (shortcut for `vm relaunch`).
+    Relaunch(vm::RelaunchArgs),
+    /// Wait until a VM is ready (shortcut for `vm ready`).
+    Ready(vm::ReadyArgs),
+    /// Manage secrets shared with VMs.
+    #[command(subcommand, visible_alias = "secrets")]
+    Secret(secret::SecretCmd),
+
+    /// Not implemented yet.
+    #[command(visible_alias = "ws")]
+    Workspace(Rest),
+    /// Not implemented yet.
+    #[command(visible_alias = "wt")]
+    Worktree(Rest),
+    /// Not implemented yet.
+    Proxy(Rest),
+    /// Not implemented yet.
+    Claude(Rest),
+    /// Not implemented yet.
+    Codex(Rest),
+    /// Not implemented yet.
+    Opencode(Rest),
+    /// Not implemented yet.
+    Amp(Rest),
+    /// Not implemented yet.
+    Copilot(Rest),
+    /// Not implemented yet.
+    Pi(Rest),
+    /// Not implemented yet.
+    New(Rest),
+    /// Not implemented yet.
+    Service(Rest),
+    /// Not implemented yet.
+    Image(Rest),
+    /// Not implemented yet.
+    Disk(Rest),
+    /// Not implemented yet.
+    Update(Rest),
+    /// Not implemented yet.
+    Activate(Rest),
+}
+
+/// Swallows any arguments of a command that is not implemented.
+#[derive(Args)]
+pub struct Rest {
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        hide = true,
+        num_args = 0..
+    )]
+    args: Vec<String>,
+}
+
+#[derive(Args)]
+pub struct JsonFlag {
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+pub enum VmCmd {
+    /// List VMs.
+    #[command(visible_aliases = ["ls", "l"])]
+    List(vm::ListArgs),
+    /// List host groups.
+    #[command(visible_alias = "groups")]
+    Group(JsonFlag),
+    /// Show a VM's details.
+    Describe(vm::HostJson),
+    /// Show the guest agent's health (does not block).
+    Health(vm::HostJson),
+    /// Show a VM's serial console log.
+    Logs(vm::LogsArgs),
+    /// Show resource usage of VMs.
+    Top(vm::TopArgs),
+    /// Create a VM in a host group.
+    #[command(visible_alias = "launch")]
+    Add(vm::AddArgs),
+    /// Delete a VM and its disk.
+    #[command(visible_aliases = ["rm", "remove"])]
+    Delete(vm::DeleteArgs),
+    /// Shut down or reboot a VM.
+    Shutdown(vm::ShutdownArgs),
+    /// Pause a VM.
+    Pause(vm::HostArg),
+    /// Resume a paused VM.
+    Resume(vm::HostArg),
+    /// Snapshot a persistent VM to disk and stop it.
+    Suspend(vm::HostArg),
+    /// Restore a suspended VM.
+    Restore(vm::RestoreArgs),
+    /// Start a stopped persistent VM again.
+    Relaunch(vm::RelaunchArgs),
+    /// Wait until a VM's agent (or userdata) is ready.
+    Ready(vm::ReadyArgs),
+    /// Inspect and change a VM's tags.
+    #[command(subcommand)]
+    Tag(vm::TagCmd),
+    /// Run a command in a VM.
+    Exec(exec::ExecArgs),
+    /// Copy files to or from a VM.
+    Cp(cp::CpArgs),
+    /// Open an interactive shell in a VM.
+    Shell(shell::ShellArgs),
+    /// Forward local ports or sockets to a VM.
+    Forward(forward::ForwardArgs),
+    /// Background commands that outlive the client.
+    #[command(subcommand)]
+    Bg(exec::BgCmd),
+    /// Commit a stopped persistent VM's disk, or list and delete commits.
+    Commit(commit::CommitArgs),
+    /// Start a new VM from a commit.
+    Fork(commit::ForkArgs),
+    /// Print `ip route` commands for reaching VMs from another machine.
+    Route(route::RouteArgs),
+}
+
+/// Run a client command and return the process exit code.
+pub fn run(conn: ConnArgs, cmd: Command) -> i32 {
+    // Exit quietly when stdout is a closed pipe (`dicer ls | head`).
+    // SAFETY: restoring the default disposition installs no handler.
+    unsafe {
+        let _ = nix::sys::signal::signal(
+            nix::sys::signal::Signal::SIGPIPE,
+            nix::sys::signal::SigHandler::SigDfl,
+        );
+    }
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
+    let res = rt.block_on(dispatch(conn, cmd));
+    // Do not wait for blocking stdin readers.
+    rt.shutdown_background();
+    match res {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {e:#}");
+            1
+        }
+    }
+}
+
+fn not_implemented(name: &str) -> anyhow::Result<i32> {
+    anyhow::bail!("`dicer {name}` is not implemented yet")
+}
+
+async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
+    // Commands that need no daemon.
+    match &cmd {
+        Command::Vm(VmCmd::Route(a)) => return route::run(a),
+        Command::Workspace(_) => return not_implemented("workspace"),
+        Command::Worktree(_) => return not_implemented("worktree"),
+        Command::Proxy(_) => return not_implemented("proxy"),
+        Command::Claude(_) => return not_implemented("claude"),
+        Command::Codex(_) => return not_implemented("codex"),
+        Command::Opencode(_) => return not_implemented("opencode"),
+        Command::Amp(_) => return not_implemented("amp"),
+        Command::Copilot(_) => return not_implemented("copilot"),
+        Command::Pi(_) => return not_implemented("pi"),
+        Command::New(_) => return not_implemented("new"),
+        Command::Service(_) => return not_implemented("service"),
+        Command::Image(_) => return not_implemented("image"),
+        Command::Disk(_) => return not_implemented("disk"),
+        Command::Update(_) => return not_implemented("update"),
+        Command::Activate(_) => return not_implemented("activate"),
+        _ => {}
+    }
+    let c = Client::from_args(&conn)?;
+    match cmd {
+        Command::Info(a) => vm::info(&c, a.json).await,
+        Command::Version => vm::version(&c).await,
+        Command::Ls(a) => vm::list(&c, &a).await,
+        Command::Cp(a) => cp::run(&c, &a).await,
+        Command::Shell(a) => shell::run(&c, &a).await,
+        Command::Bg(a) => exec::bg(&c, a).await,
+        Command::Relaunch(a) => vm::relaunch(&c, &a).await,
+        Command::Ready(a) => vm::ready(&c, &a).await,
+        Command::Secret(a) => secret::run(&c, a).await,
+        Command::Vm(v) => match v {
+            VmCmd::List(a) => vm::list(&c, &a).await,
+            VmCmd::Group(a) => vm::groups(&c, a.json).await,
+            VmCmd::Describe(a) => vm::describe(&c, &a).await,
+            VmCmd::Health(a) => vm::health(&c, &a).await,
+            VmCmd::Logs(a) => vm::logs(&c, &a).await,
+            VmCmd::Top(a) => vm::top(&c, &a).await,
+            VmCmd::Add(a) => vm::add(&c, &a).await,
+            VmCmd::Delete(a) => vm::delete(&c, &a).await,
+            VmCmd::Shutdown(a) => vm::shutdown(&c, &a).await,
+            VmCmd::Pause(a) => vm::power(&c, &a.host, "pause").await,
+            VmCmd::Resume(a) => vm::power(&c, &a.host, "resume").await,
+            VmCmd::Suspend(a) => vm::power(&c, &a.host, "suspend").await,
+            VmCmd::Restore(a) => vm::restore(&c, &a).await,
+            VmCmd::Relaunch(a) => vm::relaunch(&c, &a).await,
+            VmCmd::Ready(a) => vm::ready(&c, &a).await,
+            VmCmd::Tag(a) => vm::tag(&c, a).await,
+            VmCmd::Exec(a) => exec::exec(&c, &a).await,
+            VmCmd::Cp(a) => cp::run(&c, &a).await,
+            VmCmd::Shell(a) => shell::run(&c, &a).await,
+            VmCmd::Forward(a) => forward::run(&c, &a).await,
+            VmCmd::Bg(a) => exec::bg(&c, a).await,
+            VmCmd::Commit(a) => commit::commit(&c, a).await,
+            VmCmd::Fork(a) => commit::fork(&c, &a).await,
+            VmCmd::Route(_) => unreachable!(),
+        },
+        _ => unreachable!(),
+    }
+}
