@@ -316,7 +316,13 @@ fn base_name(p: &str) -> String {
         .unwrap_or_else(|| "data".into())
 }
 
-async fn upload(c: &Client, a: &CpArgs, host: &str, local: &str, dest: &str) -> anyhow::Result<()> {
+pub(super) async fn upload(
+    c: &Client,
+    a: &CpArgs,
+    host: &str,
+    local: &str,
+    dest: &str,
+) -> anyhow::Result<()> {
     let abs = std::path::absolute(local).with_context(|| format!("resolve {local}"))?;
     let md = std::fs::metadata(&abs).with_context(|| format!("source {local}"))?;
     let mode = match a.mode.as_deref() {

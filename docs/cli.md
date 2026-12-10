@@ -53,6 +53,16 @@ Top level:
   `secret create --type oauth-xai|github-app-user --value-file`; they do
   not need the daemon. See docs/proxy.md for the secret types.
 
+- `dicer claude|codex|opencode|copilot|amp|pi [PATH|VM]` and `dicer
+  workspace [PATH|VM]` (alias `ws`): run a coding agent, or a plain shell,
+  in a VM of its own. Without an argument they provision a VM and stop; with
+  a directory they copy it in and attach; with a VM hostname or name they
+  attach to it again. Flags: `--hostgroup`, `--uid`, `--timeout 5m`,
+  `--tmux none|local|remote`, `--name`, `--tag k=v`, `--worktree [PATH]`
+  (`--wt`), `--rm`, `--copy-credentials`, `--login`, `--credentials FILE`,
+  `--adopt-host-credentials`. Credentials stay on the host and reach the
+  agent's API through the egress proxy (docs/agents.md).
+
 `new`, `service`, `image`, `disk`, `vm route` and `proxy oauth` work
 without a running daemon; `disk` asks the daemon about VM states when it
 can reach it.
@@ -355,7 +365,8 @@ what it needs when it starts.
 - `vm fork` sets the friendly name with a tag update after the fork, because
   the fork API drops `name=` tags.
 - `vm top` prints one table and exits.
-- Copy exclusion via `.slicerignore` is not supported.
+- `vm cp` has no `.slicerignore` support; the agent launchers read
+  `.dicerignore` or `.slicerignore` when copying a workspace.
 - `vm exec --tty` runs over the shell WebSocket with DicerVM-only query
   parameters, so it needs the DicerVM guest agent.
 - `ca init` and `ca issue` keep the CA in the daemon's state directory
@@ -366,15 +377,17 @@ what it needs when it starts.
 - `proxy client create --token T` sets the new client's token, so the API
   token has to come from `--token-file` or the environment there. `proxy
   up` keeps its files in `<state-dir>/proxy`.
+- The agent launchers hand the agent's login to the egress proxy instead
+  of copying credential files into the VM; `--copy-credentials` copies
+  them as slicer does. See docs/agents.md for the other differences.
 - `worktree` keeps its metadata in `.git/dicer` and in `wt.*` tags, which
   slicer does not document, so worktrees pushed by one cannot be pulled by
   the other. It reads `.dicerignore` (untracked files only), refuses to
   pull into a host worktree changed since the push unless `--force` is
   given, brings staged changes in as unstaged ones, and installs git in
   VMs that lack it.
-- `workspace`, the agent launchers (`claude`, `codex`,
-  `opencode`, `amp`, `copilot`, `pi`), `update` and `activate` print a "not
-  implemented yet" error.
+- `workspace up|down|push|pull|status`, `update` and `activate` print a
+  "not implemented yet" error.
 - `new` has no `--storage`, `--storage-size`, `--min` or `--ca`, inlines
   `--userdata-file`, and defaults the TAP prefix to the group name.
 - `service generate` has no `--license-file` or `--suspend-on-shutdown`, and

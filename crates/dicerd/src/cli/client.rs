@@ -180,6 +180,19 @@ impl Client {
         })
     }
 
+    /// Environment that points another `dicer` process at the same API.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        let url = match &self.unix {
+            Some(p) => p.display().to_string(),
+            None => self.base.clone(),
+        };
+        let mut v = vec![("DICER_URL".to_string(), url)];
+        if let Some(t) = &self.token {
+            v.push(("DICER_TOKEN".to_string(), t.clone()));
+        }
+        v
+    }
+
     pub fn request(&self, method: Method, path_and_query: &str) -> RequestBuilder {
         let rb = self
             .http

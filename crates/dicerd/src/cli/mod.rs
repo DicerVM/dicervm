@@ -1,6 +1,7 @@
 //! The `dicer` command-line client. It mirrors the SlicerVM `slicer` command
 //! tree and talks to the daemon over its REST API.
 
+mod agent;
 mod ca;
 pub mod client;
 mod commit;
@@ -52,27 +53,27 @@ pub enum Command {
     #[command(subcommand)]
     Ca(ca::CaCmd),
 
-    /// Not implemented yet.
+    /// Launch a VM with a clean shell: copy a directory in, or reattach.
     #[command(visible_alias = "ws")]
-    Workspace(Rest),
+    Workspace(agent::WorkspaceCmd),
     /// Push a git worktree into a VM and pull its commits back.
     #[command(subcommand, visible_alias = "wt")]
     Worktree(wt::WtCmd),
     /// Egress proxy: run it, and manage its clients, secrets and rules.
     #[command(subcommand)]
     Proxy(proxy::ProxyCmd),
-    /// Not implemented yet.
-    Claude(Rest),
-    /// Not implemented yet.
-    Codex(Rest),
-    /// Not implemented yet.
-    Opencode(Rest),
-    /// Not implemented yet.
-    Amp(Rest),
-    /// Not implemented yet.
-    Copilot(Rest),
-    /// Not implemented yet.
-    Pi(Rest),
+    /// Run Claude Code in a VM: provision one, copy a directory in, or reattach.
+    Claude(agent::AgentArgs),
+    /// Run Codex in a VM: provision one, copy a directory in, or reattach.
+    Codex(agent::AgentArgs),
+    /// Run OpenCode in a VM: provision one, copy a directory in, or reattach.
+    Opencode(agent::AgentArgs),
+    /// Run Amp in a VM: provision one, copy a directory in, or reattach.
+    Amp(agent::AgentArgs),
+    /// Run GitHub Copilot CLI in a VM: provision one, copy a directory in, or reattach.
+    Copilot(agent::AgentArgs),
+    /// Run Pi in a VM: provision one, copy a directory in, or reattach.
+    Pi(agent::AgentArgs),
     /// Print a daemon config for a new host group.
     New(new::NewArgs),
     /// Run the daemon as a systemd service.
@@ -205,13 +206,9 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
     match &cmd {
         Command::Vm(VmCmd::Route(a)) => return route::run(a),
         Command::Ca(a) => return ca::run(a),
-        Command::Workspace(_) => return not_implemented("workspace"),
-        Command::Claude(_) => return not_implemented("claude"),
-        Command::Codex(_) => return not_implemented("codex"),
-        Command::Opencode(_) => return not_implemented("opencode"),
-        Command::Amp(_) => return not_implemented("amp"),
-        Command::Copilot(_) => return not_implemented("copilot"),
-        Command::Pi(_) => return not_implemented("pi"),
+        Command::Workspace(agent::WorkspaceCmd { sub: Some(s), .. }) => {
+            return not_implemented(&format!("workspace {}", s.name()));
+        }
         Command::Update(_) => return not_implemented("update"),
         Command::Activate(_) => return not_implemented("activate"),
         _ => {}
@@ -244,6 +241,13 @@ async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Ready(a) => vm::ready(&c, &a).await,
         Command::Secret(a) => secret::run(&c, a).await,
         Command::Proxy(a) => proxy::run(&c, a).await,
+        Command::Workspace(w) => agent::run(&c, &agent::WORKSPACE, &w.launch).await,
+        Command::Claude(a) => agent::run(&c, &agent::CLAUDE, &a).await,
+        Command::Codex(a) => agent::run(&c, &agent::CODEX, &a).await,
+        Command::Opencode(a) => agent::run(&c, &agent::OPENCODE, &a).await,
+        Command::Amp(a) => agent::run(&c, &agent::AMP, &a).await,
+        Command::Copilot(a) => agent::run(&c, &agent::COPILOT, &a).await,
+        Command::Pi(a) => agent::run(&c, &agent::PI, &a).await,
         Command::Worktree(a) => wt::run(&c, a).await,
         Command::Vm(v) => match v {
             VmCmd::List(a) => vm::list(&c, &a).await,
