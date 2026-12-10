@@ -38,6 +38,10 @@ pub fn run(a: &RouteArgs) -> anyhow::Result<i32> {
         let spec = g.network_spec()?;
         match (spec.mode, spec.gateway) {
             (Mode::Bridge, Some(gw)) => subnets.push((g.name.clone(), gw.trunc().to_string())),
+            (Mode::Macvtap, _) => eprintln!(
+                "# host group {}: macvtap VMs are on the LAN already; no route needed",
+                g.name
+            ),
             _ => eprintln!(
                 "# host group {}: isolated networking is not routable; use `dicer vm forward`",
                 g.name

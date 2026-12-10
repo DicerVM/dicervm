@@ -1,6 +1,7 @@
 //! The `dicer` command-line client. It mirrors the SlicerVM `slicer` command
 //! tree and talks to the daemon over its REST API.
 
+mod ca;
 pub mod client;
 mod commit;
 mod cp;
@@ -45,6 +46,9 @@ pub enum Command {
     /// Manage secrets shared with VMs.
     #[command(subcommand, visible_alias = "secrets")]
     Secret(secret::SecretCmd),
+    /// Manage host-group CAs (runs on the daemon host, as root).
+    #[command(subcommand)]
+    Ca(ca::CaCmd),
 
     /// Not implemented yet.
     #[command(visible_alias = "ws")]
@@ -197,6 +201,7 @@ async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
     // Commands that need no daemon.
     match &cmd {
         Command::Vm(VmCmd::Route(a)) => return route::run(a),
+        Command::Ca(a) => return ca::run(a),
         Command::Workspace(_) => return not_implemented("workspace"),
         Command::Worktree(_) => return not_implemented("worktree"),
         Command::Proxy(_) => return not_implemented("proxy"),

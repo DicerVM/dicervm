@@ -16,7 +16,7 @@
 use anyhow::{Context, bail};
 use dicer_net::{NetworkConfig, NetworkSpec};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 #[derive(Debug, Deserialize)]
 pub struct File {
@@ -41,6 +41,10 @@ pub struct Config {
     pub api: ApiConfig,
     #[serde(default = "yes")]
     pub graceful_shutdown: bool,
+    /// How long a VM may take to shut down before it is killed: a Go duration
+    /// (`90s`, `2m`) or a number of seconds. Default 1m.
+    #[serde(default)]
+    pub shutdown_timeout: Option<DurationValue>,
     #[serde(default)]
     pub github_user: String,
     #[serde(default)]
@@ -50,6 +54,27 @@ pub struct Config {
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
 }
+
+/// A duration in the config: a Go duration string or a number of seconds.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum DurationValue {
+    Seconds(u64),
+    Text(String),
+}
+
+impl DurationValue {
+    pub fn parse(&self) -> anyhow::Result<Duration> {
+        match self {
+            Self::Seconds(n) => Ok(Duration::from_secs(*n)),
+            Self::Text(s) => dicer_types::parse_go_duration(s.trim())
+                .map_err(|e| anyhow::anyhow!("invalid duration {s:?}: {e}")),
+        }
+    }
+}
+
+/// Default for `shutdown_timeout`.
+pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn default_hypervisor() -> String {
     "firecracker".into()
@@ -136,6 +161,9 @@ pub struct HostGroupConfig {
     /// Per-group image override.
     #[serde(default)]
     pub image: String,
+    /// CA certificates the group's VMs trust.
+    #[serde(default)]
+    pub ca: crate::ca::CaConfig,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
 }
@@ -203,6 +231,9 @@ impl Config {
                 self.hypervisor
             );
         }
+        if let Some(t) = &self.shutdown_timeout {
+            t.parse().context("shutdown_timeout")?;
+        }
         let mut seen = std::collections::HashSet::new();
         for g in &self.host_groups {
             if g.name.is_empty()
@@ -234,8 +265,21 @@ impl Config {
             }
             g.network_spec()
                 .with_context(|| format!("host group {}", g.name))?;
+            for f in &g.ca.files {
+                if f.trim().is_empty() {
+                    bail!("host group {}: empty path in ca.files", g.name);
+                }
+            }
         }
         Ok(())
+    }
+
+    /// `shutdown_timeout`, or [`DEFAULT_SHUTDOWN_TIMEOUT`] when unset.
+    pub fn shutdown_timeout(&self) -> Duration {
+        self.shutdown_timeout
+            .as_ref()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(DEFAULT_SHUTDOWN_TIMEOUT)
     }
 
     pub fn group(&self, name: &str) -> Option<&HostGroupConfig> {
@@ -265,6 +309,9 @@ impl Paths {
     }
     pub fn state_file(&self) -> PathBuf {
         self.state_dir.join("state.json")
+    }
+    pub fn ca_dir(&self, group: &str) -> PathBuf {
+        crate::ca::ca_dir(&self.state_dir, group)
     }
     pub fn secrets_dir(&self) -> PathBuf {
         self.state_dir.join("secrets")
@@ -329,5 +376,24 @@ config:
         assert_eq!(cfg.host_groups[0].vcpu, 2);
         assert!(cfg.unknown.contains_key("pci"));
         assert!(Config::parse("config:\n  hypervisor: qemu\n").is_err());
+    }
+
+    #[test]
+    fn shutdown_timeout() {
+        let t = |y: &str| Config::parse(y).map(|c| c.shutdown_timeout());
+        assert_eq!(t("config: {}\n").unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            t("config:\n  shutdown_timeout: 90s\n").unwrap(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            t("config:\n  shutdown_timeout: 2m30s\n").unwrap(),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            t("config:\n  shutdown_timeout: 5\n").unwrap(),
+            Duration::from_secs(5)
+        );
+        assert!(t("config:\n  shutdown_timeout: soon\n").is_err());
     }
 }

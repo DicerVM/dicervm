@@ -487,13 +487,7 @@ pub fn run(a: &NewArgs) -> anyhow::Result<i32> {
     };
     let yaml = render(a, keys)?;
     // Check that the daemon will accept what was generated.
-    if let Err(e) = dicerd::config::Config::parse(&yaml) {
-        if a.net == NetMode::Macvtap {
-            eprintln!("Warning: this build of dicer cannot run this config yet: {e:#}");
-        } else {
-            return Err(e.context("the generated config does not validate"));
-        }
-    }
+    dicerd::config::Config::parse(&yaml).context("the generated config does not validate")?;
     print!("{yaml}");
     Ok(0)
 }
@@ -628,8 +622,7 @@ mod tests {
         assert_eq!(cfg.api.port, 18081);
         assert_eq!(cfg.api.bind_address, "0.0.0.0");
         assert!(cfg.api.auth.enabled);
-        // shutdown_timeout is written for daemons that read it.
-        assert!(cfg.unknown.contains_key("shutdown_timeout"));
+        assert_eq!(cfg.shutdown_timeout(), std::time::Duration::from_secs(90));
     }
 
     #[test]

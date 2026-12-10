@@ -119,7 +119,8 @@ The response may also carry `persistent`.
 {"message":"Node deleted","disk_removed":"true"}
 ```
 `disk_removed` is a **string**. On failure, put the reason in `"error"`. `force=true`
-skips the graceful guest shutdown.
+skips the graceful guest shutdown. Without it the guest gets up to the config's
+`shutdown_timeout` (default 1m) to stop, unless `graceful_shutdown` is false.
 
 ### `POST /vm/{h}/relaunch` → 200 `CreateNodeResponse`
 Starts a stopped persistent VM again.
@@ -175,6 +176,8 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
   `{"action"?: "shutdown"|"reboot"}` (`{}` by default) with no query.
   - The default action must leave a persistent VM `Stopped` and relaunchable.
   - A non-persistent VM is removed when it stops.
+  - The guest gets up to the config's `shutdown_timeout` (default 1m) before
+    the VMM is killed; `force=true` kills it straight away.
 - `POST /vm/{h}/pause` and `/resume`.
 - `POST /vm/{h}/suspend` takes a Firecracker snapshot to disk and stops the VMM. Persistent VMs only.
 - `POST /vm/{h}/restore[?wait=agent&timeout=<dur>]`. With `wait=agent`, it returns
@@ -392,6 +395,14 @@ Returns 101. All messages are binary; text messages are ignored. Each frame is
 | 0x03 | SHUTDOWN | client → server | none |
 | 0x04 | HEARTBEAT | client → server (every 30 s) | none |
 | 0x05 | SESSION_CLOSE | server → client | none |
+
+DicerVM extension (`dicer vm exec --tty`): when the URL carries `cmd`, the
+PTY runs that command instead of a login shell. `args` and `env` may be
+repeated as in exec, `shell` names the interpreter (`<shell> -lc "<cmd
+args…>"`) and an empty or missing `shell` runs the program directly. Once the
+command has exited and its output has been sent, the server sends a frame of
+type 0x06 (EXIT) whose payload is the exit code as an i32 BE, then
+SESSION_CLOSE. The SDKs never send `cmd`, so they never see EXIT.
 
 ---
 

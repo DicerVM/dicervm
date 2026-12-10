@@ -44,6 +44,10 @@ pub struct ExecArgs {
     /// or a pipe or socket that already has data or is closed.
     #[arg(long, num_args = 0..=1, default_missing_value = "true", action = ArgAction::Set)]
     pub stdin: Option<bool>,
+    /// Run the command on a terminal (PTY) in the guest, for interactive
+    /// programs. stdout and stderr are merged.
+    #[arg(long, short = 't')]
+    pub tty: bool,
     /// Command and arguments.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
     pub command: Vec<String>,
@@ -280,6 +284,9 @@ fn exit_code(f: &ExecFrame) -> i32 {
 }
 
 pub async fn exec(c: &Client, a: &ExecArgs) -> anyhow::Result<i32> {
+    if a.tty {
+        return exec_tty(c, a).await;
+    }
     let host = c.resolve(&a.host).await?;
     let (cmd, args) = a.command.split_first().context("no command given")?;
     let stdin = attach_stdin(a.stdin);
@@ -316,6 +323,45 @@ pub async fn exec(c: &Client, a: &ExecArgs) -> anyhow::Result<i32> {
     match pump_frames(res).await? {
         Some(f) => Ok(exit_code(&f)),
         None => bail!("the connection closed before the command exited"),
+    }
+}
+
+/// `vm exec --tty`: the command runs on a guest PTY through the shell
+/// WebSocket in command mode (a DicerVM extension), so the NDJSON exec API
+/// stays as the SDKs expect it.
+async fn exec_tty(c: &Client, a: &ExecArgs) -> anyhow::Result<i32> {
+    let host = c.resolve(&a.host).await?;
+    let (cmd, args) = a.command.split_first().context("no command given")?;
+    let uid = a.uid.map(|u| u.to_string());
+    let gid = a.gid.map(|g| g.to_string());
+    let mut q: Vec<(&str, &str)> = vec![("cmd", cmd.as_str())];
+    q.extend(args.iter().map(|s| ("args", s.as_str())));
+    q.extend(a.env.iter().map(|s| ("env", s.as_str())));
+    if let Some(u) = &uid {
+        q.push(("uid", u));
+    }
+    if let Some(g) = &gid {
+        q.push(("gid", g));
+    }
+    if let Some(cwd) = &a.cwd {
+        q.push(("cwd", cwd));
+    }
+    if !a.shell.is_empty() {
+        q.push(("shell", &a.shell));
+    }
+    let session = super::shell::Session {
+        tty: std::io::stdin().is_terminal(),
+        bootstrap: None,
+        announce: false,
+    };
+    match session
+        .run(c, &format!("/vm/{}/shell{}", seg(&host), query(q)))
+        .await?
+    {
+        Some(code) => Ok(code),
+        None => {
+            bail!("the guest agent did not report an exit code; it may be too old for exec --tty")
+        }
     }
 }
 

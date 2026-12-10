@@ -10,6 +10,15 @@
 //!   which a veth pair joins to the host. The group owns a /22 within
 //!   169.254.0.0/16 and every VM gets its own /30 inside it. The host routes and
 //!   filters the traffic, so VMs cannot reach each other.
+//! * **Macvtap mode**: VMs sit directly on the LAN of a host interface (the
+//!   parent) with addresses from a static pool in the LAN's subnet. Firecracker
+//!   can only open TUN/TAP devices, not a macvtap's `/dev/tapN`, so each VM
+//!   gets a TAP plus a macvlan device on the parent carrying the guest's MAC
+//!   address, and two tc `mirred` redirects pass every frame between them.
+//!   The result behaves like macvtap: the guest is a separate station on the
+//!   LAN, VMs on the same parent reach each other, and the host itself cannot
+//!   reach them (macvlan never hands frames between a child and its parent).
+//!   No NAT or forward filtering applies.
 //!
 //! The pure parts (address management, names, MAC addresses, kernel boot
 //! arguments and nftables rule generation) live in [`ipam`], [`naming`] and
@@ -33,7 +42,7 @@ use std::net::Ipv4Addr;
 pub use ipnet::Ipv4Net;
 
 pub use config::NetworkConfig;
-pub use host::{HostNetwork, StaleCleanup, VmIface, netns_enter, netns_name};
+pub use host::{HostNetwork, StaleCleanup, VmIface, macvlan_name, netns_enter, netns_name};
 pub use ipam::{Ipam, IpamError, Lease, isolated_subnet};
 pub use naming::{
     IFNAMSIZ_MAX, is_tap_name, kernel_ip_arg, kernel_ip_arg_with_dns, mac_for, mac_to_string,
@@ -53,6 +62,8 @@ pub enum Mode {
     /// One network namespace per VM, joined to the host by a veth pair, with
     /// a /30 per VM out of a /22 in 169.254.0.0/16.
     Isolated,
+    /// VMs directly on the parent interface's LAN, with static addresses.
+    Macvtap,
 }
 
 /// The resolved network settings of one host group.
@@ -67,12 +78,14 @@ pub struct NetworkSpec {
     /// hash that picks the group's /22.
     pub group: String,
     pub mode: Mode,
+    /// Macvtap mode: parent interface; empty means the default route's.
+    pub parent: String,
     /// Bridge device name (bridge mode only).
     pub bridge: String,
     /// TAP device prefix, see [`tap_name`].
     pub tap_prefix: String,
     /// Gateway address with the subnet prefix, e.g. `192.168.137.1/24`.
-    /// Required in bridge mode, ignored in isolated mode.
+    /// Required in bridge and macvtap mode, ignored in isolated mode.
     pub gateway: Option<Ipv4Net>,
     /// Inclusive address range to allocate from. In isolated mode the /30
     /// blocks that fit entirely inside the range are used instead of the
@@ -94,10 +107,10 @@ impl NetworkSpec {
     /// mode, the hashed (or configured) block in isolated mode.
     pub fn subnet(&self) -> Result<Ipv4Net, IpamError> {
         match self.mode {
-            Mode::Bridge => self
+            Mode::Bridge | Mode::Macvtap => self
                 .gateway
                 .map(|g| g.trunc())
-                .ok_or_else(|| IpamError::InvalidSpec("bridge mode requires a gateway".into())),
+                .ok_or_else(|| IpamError::InvalidSpec("a gateway is required".into())),
             Mode::Isolated => Ok(match self.range {
                 Some((start, end)) => ipam::covering_net(start, end),
                 None => isolated_subnet(&self.group),

@@ -669,6 +669,7 @@ pub async fn add(c: &Client, a: &AddArgs) -> anyhow::Result<i32> {
             gid: None,
             cwd: None,
             shell: None,
+            bootstrap: None,
         };
         return super::shell::run(c, &args).await;
     }
