@@ -164,6 +164,11 @@ command line is kept.
   the fork API drops `name=` tags.
 - `vm top` prints one table and exits.
 - Copy exclusion via `.slicerignore` is not supported.
+- `vm exec --tty` runs over the shell WebSocket with DicerVM-only query
+  parameters, so it needs the DicerVM guest agent.
+- `ca init` and `ca issue` keep the CA in the daemon's state directory
+  (`<state-dir>/ca/<group>`) instead of `./.slicer/ca/<group>` under the
+  working directory.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
 - `workspace`, `worktree`, `proxy`, the agent launchers (`claude`, `codex`,
