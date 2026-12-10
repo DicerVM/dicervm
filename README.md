@@ -6,6 +6,8 @@ and TypeScript SDKs work with it unchanged.
 VM root filesystems are OCI images, stored with containerd's devmapper
 snapshotter.
 
+Documentation: https://dicervm.github.io
+
 This is early work. The API being implemented is described in
 docs/api-contract.md. The `dicer` binary is both the daemon (`dicer up`) and a
 command-line client with the same commands as SlicerVM's `slicer` CLI; see
