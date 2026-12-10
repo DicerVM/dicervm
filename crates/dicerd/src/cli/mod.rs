@@ -11,6 +11,7 @@ mod forward;
 mod image;
 mod new;
 mod output;
+mod proxy;
 mod route;
 mod secret;
 mod service;
@@ -56,8 +57,9 @@ pub enum Command {
     /// Not implemented yet.
     #[command(visible_alias = "wt")]
     Worktree(Rest),
-    /// Not implemented yet.
-    Proxy(Rest),
+    /// Egress proxy: run it, and manage its clients, secrets and rules.
+    #[command(subcommand)]
+    Proxy(proxy::ProxyCmd),
     /// Not implemented yet.
     Claude(Rest),
     /// Not implemented yet.
@@ -197,14 +199,13 @@ fn not_implemented(name: &str) -> anyhow::Result<i32> {
     anyhow::bail!("`dicer {name}` is not implemented yet")
 }
 
-async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
+async fn dispatch(mut conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
     // Commands that need no daemon.
     match &cmd {
         Command::Vm(VmCmd::Route(a)) => return route::run(a),
         Command::Ca(a) => return ca::run(a),
         Command::Workspace(_) => return not_implemented("workspace"),
         Command::Worktree(_) => return not_implemented("worktree"),
-        Command::Proxy(_) => return not_implemented("proxy"),
         Command::Claude(_) => return not_implemented("claude"),
         Command::Codex(_) => return not_implemented("codex"),
         Command::Opencode(_) => return not_implemented("opencode"),
@@ -220,6 +221,14 @@ async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Service(a) => return service::run(&a),
         Command::Image(a) => return image::run(a).await,
         Command::Disk(a) => return disk::run(&conn, a).await,
+        Command::Proxy(proxy::ProxyCmd::Up(a)) => return proxy::up(a).await,
+        // `--token` here is the new client's token, not the API token.
+        Command::Proxy(proxy::ProxyCmd::Client(proxy::ClientCmd::Create { name, .. })) => {
+            Command::Proxy(proxy::ProxyCmd::Client(proxy::ClientCmd::Create {
+                name,
+                token: conn.token.take(),
+            }))
+        }
         cmd => cmd,
     };
     let c = Client::from_args(&conn)?;
@@ -233,6 +242,7 @@ async fn dispatch(conn: ConnArgs, cmd: Command) -> anyhow::Result<i32> {
         Command::Relaunch(a) => vm::relaunch(&c, &a).await,
         Command::Ready(a) => vm::ready(&c, &a).await,
         Command::Secret(a) => secret::run(&c, a).await,
+        Command::Proxy(a) => proxy::run(&c, a).await,
         Command::Vm(v) => match v {
             VmCmd::List(a) => vm::list(&c, &a).await,
             VmCmd::Group(a) => vm::groups(&c, a.json).await,
