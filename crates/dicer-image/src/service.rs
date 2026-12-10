@@ -1,5 +1,7 @@
 //! The containerd-backed [`ImageService`].
 
+pub(crate) mod admin;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write};

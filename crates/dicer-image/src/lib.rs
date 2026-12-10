@@ -29,6 +29,9 @@ pub use manifest::{host_arch, oci_arch};
 pub use mounts::{MountInfo, mounts_to_device};
 pub use reference::normalize_reference;
 pub use service::ImageService;
+pub use service::admin::{
+    DiskInfo, ImageInfo, SnapshotInfo, SnapshotKind, disk_key, snapshot_users,
+};
 
 use std::path::PathBuf;
 

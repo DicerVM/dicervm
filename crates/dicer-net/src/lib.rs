@@ -33,10 +33,11 @@ use std::net::Ipv4Addr;
 pub use ipnet::Ipv4Net;
 
 pub use config::NetworkConfig;
-pub use host::{HostNetwork, VmIface, netns_enter, netns_name};
+pub use host::{HostNetwork, StaleCleanup, VmIface, netns_enter, netns_name};
 pub use ipam::{Ipam, IpamError, Lease, isolated_subnet};
 pub use naming::{
-    IFNAMSIZ_MAX, kernel_ip_arg, kernel_ip_arg_with_dns, mac_for, mac_to_string, tap_name,
+    IFNAMSIZ_MAX, is_tap_name, kernel_ip_arg, kernel_ip_arg_with_dns, mac_for, mac_to_string,
+    tap_name,
 };
 
 /// Default DNS servers handed to guests when a host group sets none.

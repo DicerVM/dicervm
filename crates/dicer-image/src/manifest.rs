@@ -66,6 +66,8 @@ pub struct ManifestInfo {
     pub config_digest: String,
     /// Layer blob digests, base layer first.
     pub layers: Vec<String>,
+    /// Size of the config and layer blobs together (compressed), in bytes.
+    pub size: u64,
 }
 
 pub fn parse_manifest(json: &[u8]) -> Result<ManifestInfo> {
@@ -73,6 +75,7 @@ pub fn parse_manifest(json: &[u8]) -> Result<ManifestInfo> {
     Ok(ManifestInfo {
         config_digest: m.config().digest().to_string(),
         layers: m.layers().iter().map(|l| l.digest().to_string()).collect(),
+        size: m.config().size() + m.layers().iter().map(|l| l.size()).sum::<u64>(),
     })
 }
 

@@ -20,6 +20,12 @@ cargo build --release -p dicerd
 sudo ./target/release/dicer up examples/dicer.yaml
 ```
 
+`dicer new HOSTGROUP > dicer.yaml` writes a config for your own host group,
+and `sudo dicer service generate --install dicer.yaml` runs the daemon as a
+systemd service; see docs/cli.md. After an unclean exit (a killed daemon or
+a host crash), `dicer up --force` removes the VMMs, TAPs, bridges and
+firewall chains it left behind before starting.
+
 The API listens on 127.0.0.1:8080. The token is written to
 /var/lib/dicer/auth/token on first start. VM console logs go to
 /var/log/dicer/<hostname>.txt.

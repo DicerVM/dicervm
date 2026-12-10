@@ -262,7 +262,17 @@ impl Runtime for FirecrackerRuntime {
         let disk = match &spec.disk {
             DiskSource::Image(reference) => {
                 let img = self.image(reference).await?;
-                self.images.prepare_root_disk(&img, &spec.hostname).await?
+                match self.images.prepare_root_disk(&img, &spec.hostname).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // `dicer image remove` may have removed the cached
+                        // image: pull it again and retry once.
+                        tracing::warn!("prepare root disk: {e:#}; pulling {reference} again");
+                        self.pulled.lock().await.remove(reference);
+                        let img = self.image(reference).await?;
+                        self.images.prepare_root_disk(&img, &spec.hostname).await?
+                    }
+                }
             }
             DiskSource::Commit(id) => self.images.prepare_from_commit(id, &spec.hostname).await?,
         };
