@@ -41,8 +41,12 @@ pub struct LaunchSpec {
     /// `None` = no NIC.
     pub network: Option<(NetworkSpec, Lease)>,
     pub disk: DiskSource,
-    /// Resume from a memory snapshot instead of booting.
+    /// Resume from a memory snapshot instead of booting: the VM's own
+    /// (suspend/restore) or a memory commit's (memory fork).
     pub restore: Option<SuspendRecord>,
+    /// Start with the network interface down (a memory fork before
+    /// finalisation); see [`Runtime::set_quarantine`].
+    pub quarantine: bool,
     pub boot: Arc<dyn BootProvider>,
 }
 
@@ -54,6 +58,14 @@ pub trait Instance: Send + Sync {
     async fn resume(&self) -> anyhow::Result<()>;
     /// Write a full memory snapshot. The VM must be paused.
     async fn snapshot(&self, snapshot: &Path, memory: &Path) -> anyhow::Result<()>;
+    /// Host path of the root disk the VM is using.
+    fn root_disk(&self) -> anyhow::Result<std::path::PathBuf> {
+        anyhow::bail!("this runtime does not expose root disks")
+    }
+    /// Re-point the root drive at `device` (same content, new host backing).
+    async fn swap_root_disk(&self, _device: &Path) -> anyhow::Result<()> {
+        anyhow::bail!("this runtime cannot swap root disks")
+    }
     /// Ask the guest to stop on its own (reboot ends a Firecracker VM).
     async fn request_stop(&self) -> anyhow::Result<()>;
     /// Resolves once the VM is gone.
@@ -90,4 +102,31 @@ pub trait Runtime: Send + Sync {
     /// Commit a stopped VM's disk under `commit_id`.
     async fn commit_disk(&self, hostname: &str, commit_id: &str) -> anyhow::Result<()>;
     async fn remove_commit(&self, commit_id: &str) -> anyhow::Result<()>;
+    /// Commit the disk of a running, paused VM under `commit_id` and move the
+    /// VM onto a fresh writable disk on top of the commit. On error,
+    /// [`LiveCommitError::committed`] says whether the commit was made.
+    async fn commit_live_disk(
+        &self,
+        _hostname: &str,
+        _commit_id: &str,
+        _inst: &dyn Instance,
+    ) -> Result<(), LiveCommitError> {
+        Err(LiveCommitError {
+            committed: false,
+            error: anyhow::anyhow!("{} runtime cannot commit a running disk", self.name()),
+        })
+    }
+    /// Take a VM's network interface down (`true`) or bring it back up.
+    async fn set_quarantine(&self, _hostname: &str, _quarantined: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A failed [`Runtime::commit_live_disk`].
+#[derive(Debug)]
+pub struct LiveCommitError {
+    /// The commit exists, but the VM could not be moved off the committed disk
+    /// (it must not run on: it would write into the commit).
+    pub committed: bool,
+    pub error: anyhow::Error,
 }

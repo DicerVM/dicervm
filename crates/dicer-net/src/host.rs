@@ -9,7 +9,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use futures::TryStreamExt;
 use nftables::schema::Nftables;
-use rtnetlink::{Handle, LinkBridge, LinkUnspec, LinkVeth};
+use rtnetlink::packet_route::link::MacVlanMode;
+use rtnetlink::packet_route::route::{RouteAttribute, RouteHeader};
+use rtnetlink::packet_route::tc::TcHandle;
+use rtnetlink::{Handle, LinkBridge, LinkMacVlan, LinkUnspec, LinkVeth, RouteMessageBuilder};
 use sha2::{Digest, Sha256};
 
 use crate::ipam::Lease;
@@ -64,6 +67,25 @@ pub fn netns_name(tap: &str) -> String {
 fn veth_peer_tmp_name(tap: &str) -> String {
     let d = Sha256::digest(tap.as_bytes());
     format!("dvp{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+}
+
+/// Name of the macvlan device that carries a macvtap-mode VM's traffic
+/// between its TAP and the parent interface.
+pub fn macvlan_name(tap: &str) -> String {
+    let d = Sha256::digest(tap.as_bytes());
+    format!("dmv{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3])
+}
+
+/// Stops the kernel from configuring IPv6 on a link that only forwards
+/// frames: a link-local address derived from the guest's MAC would clash
+/// with the guest's own. Best effort (IPv6 may be off altogether).
+async fn disable_ipv6(name: &str) {
+    let path = format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6");
+    if let Err(e) = tokio::fs::write(&path, "1\n").await
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!("{path}: {e}");
+    }
 }
 
 fn has_errno(e: &rtnetlink::Error, errno: i32) -> bool {
@@ -154,6 +176,34 @@ async fn enable_ip_forward() -> Result<()> {
         .context("enabling net.ipv4.ip_forward")
 }
 
+/// Sends every frame arriving on link `from` out of link `to`: an ingress
+/// qdisc on `from` with a match-all u32 filter and a mirred egress
+/// redirect. Replaces an existing ingress qdisc (and with it any filters).
+async fn redirect_all(h: &Handle, from: u32, to: u32) -> Result<()> {
+    let idx = from as i32;
+    // A fresh ingress qdisc drops any filters left from before.
+    let mut del = h.qdisc().del(idx);
+    del.message_mut().header.parent = TcHandle::INGRESS;
+    del.message_mut().header.handle = TcHandle::from(0xffff_0000);
+    let _ = del.execute().await;
+    h.qdisc()
+        .add(idx)
+        .ingress()
+        .execute()
+        .await
+        .with_context(|| format!("adding ingress qdisc to link #{from}"))?;
+    h.traffic_filter(idx)
+        .add()
+        .ingress()
+        // ETH_P_ALL, in network byte order as tc expects.
+        .protocol(0x0003u16.to_be())
+        .redirect(to)
+        .context("building tc redirect")?
+        .execute()
+        .await
+        .with_context(|| format!("redirecting link #{from} to #{to} (is act_mirred available?)"))
+}
+
 /// errno values netlink reports (as negatives).
 mod libc_errno {
     pub use nix::libc::{EEXIST, ENODEV};
@@ -178,6 +228,12 @@ impl HostNetwork {
     /// mode, the bridge with the gateway address. Idempotent.
     pub async fn ensure_group(&self, spec: &NetworkSpec) -> Result<()> {
         let subnet = spec.subnet()?;
+        if spec.mode == Mode::Macvtap {
+            // No bridge, NAT or forwarding: frames go straight to the LAN.
+            let parent = self.parent_of(spec).await?;
+            tracing::info!(group = %spec.group, %parent, %subnet, "macvtap network ready");
+            return Ok(());
+        }
         enable_ip_forward().await?;
         if spec.mode == Mode::Bridge {
             let gw = spec.gateway.context("bridge mode requires a gateway")?;
@@ -213,8 +269,18 @@ impl HostNetwork {
                 None
             }
             Mode::Isolated => Some(self.create_isolated(tap, lease).await?),
+            Mode::Macvtap => {
+                self.create_macvtap(spec, tap, mac).await?;
+                None
+            }
         };
-        apply_nft(&firewall::vm_ruleset(spec, tap, lease)).await?;
+        if spec.mode == Mode::Macvtap {
+            if !spec.allow.is_empty() || !spec.drop.is_empty() {
+                tracing::warn!(tap, "allow/drop rules are not applied in macvtap mode");
+            }
+        } else {
+            apply_nft(&firewall::vm_ruleset(spec, tap, lease)).await?;
+        }
         tracing::debug!(tap, hostname, ip = %lease.ip, "vm interface ready");
         Ok(VmIface {
             tap: tap.to_string(),
@@ -234,6 +300,103 @@ impl HostNetwork {
             .with_context(|| format!("creating TAP {tap}"))?;
         let idx = require_link(h, tap).await?;
         set_up(h, idx, Some(br)).await
+    }
+
+    /// The parent interface of a macvtap group: `spec.parent`, or the
+    /// interface of the IPv4 default route.
+    pub async fn parent_of(&self, spec: &NetworkSpec) -> Result<String> {
+        if !spec.parent.is_empty() {
+            link_index(&self.handle, &spec.parent)
+                .await?
+                .with_context(|| format!("parent interface {} does not exist", spec.parent))?;
+            return Ok(spec.parent.clone());
+        }
+        self.default_route_iface()
+            .await?
+            .context("no IPv4 default route to pick a parent interface from; set network.parent")
+    }
+
+    async fn default_route_iface(&self) -> Result<Option<String>> {
+        let h = &self.handle;
+        let mut routes = h
+            .route()
+            .get(RouteMessageBuilder::<std::net::Ipv4Addr>::new().build())
+            .execute();
+        let mut best: Option<(u32, u32)> = None; // (priority, oif)
+        while let Some(r) = routes.try_next().await.context("listing routes")? {
+            if r.header.destination_prefix_length != 0
+                || r.header.table != RouteHeader::RT_TABLE_MAIN
+            {
+                continue;
+            }
+            let mut oif = None;
+            let mut prio = 0;
+            for a in &r.attributes {
+                match a {
+                    RouteAttribute::Oif(i) => oif = Some(*i),
+                    RouteAttribute::Priority(p) => prio = *p,
+                    _ => {}
+                }
+            }
+            if let Some(oif) = oif
+                && best.is_none_or(|(p, _)| prio < p)
+            {
+                best = Some((prio, oif));
+            }
+        }
+        let Some((_, oif)) = best else {
+            return Ok(None);
+        };
+        let link = h
+            .link()
+            .get()
+            .match_index(oif)
+            .execute()
+            .try_next()
+            .await
+            .context("looking up the default route's interface")?;
+        Ok(link.and_then(|l| {
+            l.attributes.into_iter().find_map(|a| match a {
+                rtnetlink::packet_route::link::LinkAttribute::IfName(n) => Some(n),
+                _ => None,
+            })
+        }))
+    }
+
+    /// A TAP for Firecracker plus a macvlan on the parent with the guest's
+    /// MAC, joined by tc mirred redirects in both directions.
+    async fn create_macvtap(&self, spec: &NetworkSpec, tap: &str, mac: [u8; 6]) -> Result<()> {
+        let h = &self.handle;
+        let parent = self.parent_of(spec).await?;
+        let parent_idx = require_link(h, &parent).await?;
+        let name = tap.to_string();
+        tokio::task::spawn_blocking(move || tap::create_persistent_tap(&name))
+            .await?
+            .with_context(|| format!("creating TAP {tap}"))?;
+        let tap_idx = require_link(h, tap).await?;
+
+        // Recreate the macvlan so its MAC and parent are current.
+        let mv = macvlan_name(tap);
+        delete_link(h, &mv).await?;
+        h.link()
+            .add(
+                LinkMacVlan::new(&mv, parent_idx, MacVlanMode::Bridge)
+                    .address(mac.to_vec())
+                    .build(),
+            )
+            .execute()
+            .await
+            .with_context(|| format!("creating macvlan {mv} on {parent}"))?;
+        let mv_idx = require_link(h, &mv).await?;
+        disable_ipv6(tap).await;
+        disable_ipv6(&mv).await;
+
+        for (from, to) in [(tap_idx, mv_idx), (mv_idx, tap_idx)] {
+            redirect_all(h, from, to).await?;
+        }
+        set_up(h, mv_idx, None).await?;
+        set_up(h, tap_idx, None).await?;
+        Ok(())
     }
 
     async fn create_isolated(&self, tap: &str, lease: &Lease) -> Result<String> {
@@ -315,7 +478,11 @@ impl HostNetwork {
         let h = &self.handle;
         apply_nft(&firewall::vm_teardown(&iface.tap)).await?;
         match &iface.netns {
-            None => delete_link(h, &iface.tap).await?,
+            None => {
+                delete_link(h, &iface.tap).await?;
+                // Macvtap mode; nothing to do otherwise.
+                delete_link(h, &macvlan_name(&iface.tap)).await?;
+            }
             Some(name) => {
                 let path = netns::path(name);
                 if path.exists() {
@@ -335,6 +502,29 @@ impl HostNetwork {
             }
         }
         Ok(())
+    }
+
+    /// Sets the VM's TAP down (`up == false`) or up again. A down TAP drops
+    /// everything the guest sends or would receive: used to quarantine a
+    /// memory fork until it has taken on its own identity.
+    pub async fn set_vm_iface_up(&self, iface: &VmIface, up: bool) -> Result<()> {
+        async fn set(h: Handle, tap: String, up: bool) -> Result<()> {
+            let idx = require_link(&h, &tap).await?;
+            let b = LinkUnspec::new_with_index(idx);
+            let b = if up { b.up() } else { b.down() };
+            h.link()
+                .set(b.build())
+                .execute()
+                .await
+                .with_context(|| format!("setting {tap} {}", if up { "up" } else { "down" }))
+        }
+        let tap = iface.tap.clone();
+        match &iface.netns {
+            None => set(self.handle.clone(), tap, up).await,
+            Some(name) => {
+                netns::run_in(netns::path(name), move |h| Box::pin(set(h, tap, up))).await
+            }
+        }
     }
 
     /// Removes the group's NAT chain and, in bridge mode, its bridge. VM
@@ -401,7 +591,8 @@ impl HostNetwork {
     /// Removes what an unclean exit may have left of the group: TAP devices
     /// (bridge mode: TUN devices named like the group's TAPs that are on the
     /// group's bridge or on no bridge; isolated mode: veth host ends and
-    /// `dicer-<tap>` namespaces), the policy and NAT chains, and the bridge.
+    /// `dicer-<tap>` namespaces; macvtap mode: TAPs and their macvlans), the
+    /// policy and NAT chains, and the bridge.
     ///
     /// Only for daemon start-up: it also removes what a running daemon for
     /// the same group would be using. Firecracker processes holding the
@@ -412,7 +603,7 @@ impl HostNetwork {
         let mut done = StaleCleanup::default();
         let bridge_idx = match spec.mode {
             Mode::Bridge => link_index(h, &spec.bridge).await?,
-            Mode::Isolated => None,
+            Mode::Isolated | Mode::Macvtap => None,
         };
         let mut links = Vec::new();
         let mut stream = h.link().get().execute();
@@ -444,6 +635,8 @@ impl HostNetwork {
                         && (controller.is_none() || controller == bridge_idx)
                 }
                 Mode::Isolated => kind == Some(InfoKind::Veth),
+                // TAPs here are on no bridge; their macvlans go with them below.
+                Mode::Macvtap => kind == Some(InfoKind::Tun) && controller.is_none(),
             };
             if ours {
                 links.push(name);
@@ -451,8 +644,10 @@ impl HostNetwork {
         }
         for name in links {
             delete_link(h, &name).await?;
-            if spec.mode == Mode::Isolated {
-                delete_link(h, &veth_peer_tmp_name(&name)).await?;
+            match spec.mode {
+                Mode::Isolated => delete_link(h, &veth_peer_tmp_name(&name)).await?,
+                Mode::Macvtap => delete_link(h, &macvlan_name(&name)).await?,
+                Mode::Bridge => {}
             }
             done.links.push(name);
         }
@@ -497,6 +692,8 @@ mod tests {
         assert_eq!(veth_peer_tmp_name("vm1"), veth_peer_tmp_name("vm1"));
         assert_ne!(veth_peer_tmp_name("vm1"), veth_peer_tmp_name("vm2"));
         assert_eq!(netns_name("vm1"), "dicer-vm1");
+        assert!(macvlan_name(&t).len() <= crate::IFNAMSIZ_MAX);
+        assert_ne!(macvlan_name("vm1"), veth_peer_tmp_name("vm1"));
     }
 
     #[test]

@@ -114,7 +114,7 @@ impl Ipam {
     /// in `used` that fall outside the pool are ignored.
     pub fn new(spec: &NetworkSpec, used: impl IntoIterator<Item = Ipv4Addr>) -> Result<Self> {
         let mut ipam = match spec.mode {
-            Mode::Bridge => Self::new_bridge(spec)?,
+            Mode::Bridge | Mode::Macvtap => Self::new_bridge(spec)?,
             Mode::Isolated => Self::new_isolated(spec)?,
         };
         for ip in used {
@@ -359,6 +359,7 @@ mod tests {
         NetworkSpec {
             group: "vm".into(),
             mode: Mode::Bridge,
+            parent: String::new(),
             bridge: "brvm0".into(),
             tap_prefix: "vm".into(),
             gateway: Some(gw.parse().unwrap()),

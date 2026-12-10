@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use dicer_agent::{AppState, boot, router, upload};
+use dicer_agent::{AppState, boot, ca, router, upload};
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser)]
@@ -35,6 +35,42 @@ enum Cmd {
         #[command(subcommand)]
         cmd: UploadCmd,
     },
+    /// CA certificates DicerVM installed in this VM's trust store.
+    Ca {
+        #[command(subcommand)]
+        cmd: CaCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum CaCmd {
+    /// Install CA certificates: the PEM files given, or without files the
+    /// host group's CAs fetched from the host again. Needs root.
+    Install {
+        /// PEM files (each may hold several certificates).
+        files: Vec<PathBuf>,
+    },
+    /// List the installed CAs.
+    #[command(visible_alias = "ls")]
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one installed CA and its PEM.
+    Show {
+        /// Short ID (or an unambiguous prefix of it).
+        short: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop trusting one CA. Needs root.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Short ID (or an unambiguous prefix of it).
+        short: String,
+    },
+    /// Remove every CA DicerVM installed; the OS bundle is untouched. Needs root.
+    Wipe,
 }
 
 #[derive(Subcommand)]
@@ -61,6 +97,7 @@ enum UploadCmd {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::Ca { cmd } => ca_command(cmd),
         Cmd::Upload { cmd } => match cmd {
             UploadCmd::Check => {
                 upload::check();
@@ -90,6 +127,67 @@ fn main() -> anyhow::Result<()> {
             ))
         }
     }
+}
+
+fn ca_command(cmd: CaCmd) -> anyhow::Result<()> {
+    let paths = ca::CaPaths::default();
+    match cmd {
+        CaCmd::Install { files } => {
+            let pems = if files.is_empty() {
+                let b = boot::Boot::new(boot::BootTarget::default(), boot::BootPaths::default())
+                    .with_fetch_timeout(std::time::Duration::from_secs(5));
+                let cfg = tokio::runtime::Runtime::new()?.block_on(b.fetch_config())?;
+                cfg.ca_certs
+            } else {
+                files
+                    .iter()
+                    .map(|f| {
+                        std::fs::read_to_string(f)
+                            .map_err(|e| anyhow::anyhow!("read {}: {e}", f.display()))
+                    })
+                    .collect::<anyhow::Result<_>>()?
+            };
+            if pems.is_empty() {
+                println!("No CA certificates to install.");
+                return Ok(());
+            }
+            let n = paths.install(&pems)?;
+            println!("{n} CA certificate(s) added.");
+        }
+        CaCmd::List { json } => {
+            let list = paths.list()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                print!("{}", ca::table(&list));
+            }
+        }
+        CaCmd::Show { short, json } => {
+            let c = paths.find(&short)?;
+            if json {
+                let mut v = serde_json::to_value(&c)?;
+                v["pem"] = c.pem.clone().into();
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                println!("Short:      {}", c.short);
+                println!("Subject:    {}", c.subject);
+                println!("Issuer:     {}", c.issuer);
+                println!("Not before: {}", c.not_before);
+                println!("Not after:  {}", c.not_after);
+                println!("Path:       {}", c.path);
+                print!("{}", c.pem);
+            }
+        }
+        CaCmd::Remove { short } => {
+            let c = paths.remove(&short)?;
+            println!("Removed {} ({})", c.short, c.subject);
+        }
+        CaCmd::Wipe => {
+            let n = paths.wipe()?;
+            println!("Removed {n} CA certificate(s).");
+        }
+    }
+    Ok(())
 }
 
 fn boot_target(

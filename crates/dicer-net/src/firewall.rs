@@ -59,7 +59,7 @@ pub enum VmSelector {
 impl VmSelector {
     pub fn for_vm(spec: &NetworkSpec, tap: &str, lease: &Lease) -> Self {
         match spec.mode {
-            Mode::Bridge => VmSelector::Bridge {
+            Mode::Bridge | Mode::Macvtap => VmSelector::Bridge {
                 bridge: spec.bridge.clone(),
                 ip: lease.ip.addr(),
             },
@@ -285,7 +285,7 @@ pub fn vm_ruleset(spec: &NetworkSpec, tap: &str, lease: &Lease) -> Nftables<'sta
     let selector = VmSelector::for_vm(spec, tap, lease);
     let isolated = match spec.mode {
         Mode::Isolated => spec.subnet().ok(),
-        Mode::Bridge => None,
+        Mode::Bridge | Mode::Macvtap => None,
     };
     let rules = vm_policy_rules(
         &selector,
@@ -337,6 +337,7 @@ mod tests {
         NetworkSpec {
             group: "sbox".into(),
             mode,
+            parent: String::new(),
             bridge: "brvm0".into(),
             tap_prefix: "vm".into(),
             gateway: Some("192.168.137.1/24".parse().unwrap()),

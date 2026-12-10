@@ -3,7 +3,7 @@
 use crate::{
     agent,
     config::{Config, HostGroupConfig, Paths},
-    runtime::{BootProvider, DiskSource, Instance, LaunchSpec, Runtime},
+    runtime::{BootProvider, DiskSource, Instance, LaunchSpec, LiveCommitError, Runtime},
     store::{CommitRecord, NodeRecord, Store, SuspendRecord},
 };
 use anyhow::Context;
@@ -15,6 +15,7 @@ use dicer_agent::error::ApiError;
 use dicer_net::{Ipam, Ipv4Net, Lease, NetworkSpec};
 use dicer_types::{
     boot::{BootConfig, SecretFile},
+    finalise::{FINALISE_PATH, FinaliseRequest, FinaliseResponse},
     node::{
         AgentHealth, CreateNodeRequest, CreateNodeResponse, NetworkPolicyOverride, Node, NodeStatus,
     },
@@ -30,9 +31,6 @@ use std::{
     time::Duration,
 };
 use tokio::sync::{Mutex, RwLock};
-
-/// How long a graceful stop may take before the VMM is killed.
-const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
@@ -90,6 +88,9 @@ pub struct Manager {
     vms: RwLock<HashMap<String, Arc<Vm>>>,
     /// Per-group IPAM and hostname allocation.
     alloc: Mutex<()>,
+    /// Per-group CA certificates (PEM) for the guest trust store, read at
+    /// startup.
+    ca_certs: StdMutex<HashMap<String, Vec<String>>>,
     me: Weak<Manager>,
 }
 
@@ -118,6 +119,8 @@ pub struct NewVm {
     pub disk: DiskSource,
     pub commit_id: String,
     pub fixups: Vec<String>,
+    /// Memory fork: resume this memory commit's snapshot instead of booting.
+    pub memory: Option<SuspendRecord>,
 }
 
 fn not_found(host: &str) -> ApiError {
@@ -133,6 +136,7 @@ impl Manager {
             runtime,
             vms: RwLock::default(),
             alloc: Mutex::new(()),
+            ca_certs: StdMutex::default(),
             me: me.clone(),
         })
     }
@@ -186,6 +190,18 @@ impl Manager {
     /// create the `count` VMs each group declares.
     pub async fn start(&self) -> anyhow::Result<()> {
         for g in &self.cfg.host_groups {
+            if !g.ca.is_empty() {
+                let certs = crate::ca::group_certs(&self.paths.state_dir, &g.name, &g.ca)
+                    .with_context(|| format!("CA for host group {}", g.name))?;
+                tracing::info!(
+                    "host group {}: {} CA certificate(s) for guests",
+                    g.name,
+                    certs.len()
+                );
+                self.ca_certs.lock().unwrap().insert(g.name.clone(), certs);
+            }
+        }
+        for g in &self.cfg.host_groups {
             let net = g.network_spec()?;
             self.runtime
                 .init_group(g, &net, &self.cfg.image_for(g))
@@ -207,12 +223,17 @@ impl Manager {
                 .write()
                 .await
                 .insert(rec.hostname.clone(), vm.clone());
-            if !rec.persistent {
+            if !rec.persistent || rec.finalisation_pending {
                 tracing::info!(
-                    "{}: removing ephemeral VM left from the previous run",
-                    rec.hostname
+                    "{}: removing {} VM left from the previous run",
+                    rec.hostname,
+                    if rec.persistent {
+                        "unfinalised memory fork"
+                    } else {
+                        "ephemeral"
+                    }
                 );
-                if let Err(e) = self.destroy(&vm, true).await {
+                if let Err(e) = self.destroy(&vm, false).await {
                     tracing::warn!("{}: cleanup failed: {e:#}", rec.hostname);
                 }
             } else if !rec.stopped
@@ -237,6 +258,7 @@ impl Manager {
                     disk: DiskSource::Image(self.cfg.image_for(g)),
                     commit_id: String::new(),
                     fixups: vec![],
+                    memory: None,
                 };
                 if let Err(e) = self.create_named(new, Some(host.clone())).await {
                     tracing::error!("{host}: create failed: {}", e.message);
@@ -253,7 +275,10 @@ impl Manager {
             if let Some(inst) = vm.instance().await {
                 vm.stopping.store(true, Ordering::SeqCst);
                 if self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
-                    let _ = tokio::time::timeout(Duration::from_secs(10), inst.wait_exit()).await;
+                    let limit = self.cfg.shutdown_timeout();
+                    if tokio::time::timeout(limit, inst.wait_exit()).await.is_err() {
+                        tracing::warn!("{}: did not stop within {limit:?}; killing", vm.hostname);
+                    }
                 }
                 inst.kill().await;
             }
@@ -408,6 +433,7 @@ impl Manager {
                 stopped: false,
                 suspended: None,
                 fixups: new.fixups.clone(),
+                finalisation_pending: new.memory.is_some(),
             };
             self.store
                 .update(|s| s.nodes.insert(rec.hostname.clone(), rec.clone()))?;
@@ -418,9 +444,9 @@ impl Manager {
             .write()
             .await
             .insert(rec.hostname.clone(), vm.clone());
-        if let Err(e) = self.boot_with_disk(&vm, None, new.disk).await {
+        if let Err(e) = self.boot_with_disk(&vm, new.memory, new.disk).await {
             tracing::error!("{}: launch failed: {e:#}", rec.hostname);
-            let _ = self.destroy(&vm, true).await;
+            let _ = self.destroy(&vm, false).await;
             return Err(ApiError::internal(format!(
                 "launch {}: {e:#}",
                 rec.hostname
@@ -509,7 +535,9 @@ impl Manager {
             let spec = self.network_for(&g, rec.network.as_ref())?;
             let ip: Ipv4Net = rec.ip.parse().context("stored IP")?;
             let gateway = match spec.mode {
-                dicer_net::Mode::Bridge => spec.gateway.map(|g| g.addr()).context("gateway")?,
+                dicer_net::Mode::Bridge | dicer_net::Mode::Macvtap => {
+                    spec.gateway.map(|g| g.addr()).context("gateway")?
+                }
                 // /30: network, gateway, VM, broadcast.
                 dicer_net::Mode::Isolated => Ipv4Addr::from(u32::from(ip.network()) + 1),
             };
@@ -523,6 +551,7 @@ impl Manager {
             network,
             disk,
             restore,
+            quarantine: rec.finalisation_pending,
             boot: Arc::new(Boot(self.me.clone())),
         };
         let inst = self.runtime.launch(spec).await?;
@@ -563,7 +592,7 @@ impl Manager {
             self.mark_stopped(vm, &rec).await;
         } else {
             tracing::info!("{}: exited; removing ephemeral VM", vm.hostname);
-            let _ = self.destroy(vm, true).await;
+            let _ = self.destroy(vm, false).await;
         }
     }
 
@@ -630,17 +659,18 @@ impl Manager {
         let vm = self.vm(host).await?;
         // Run detached so a client disconnect can't abort a half-done teardown.
         let me = self.arc();
-        tokio::spawn(async move { me.destroy(&vm, force).await })
+        let graceful = !force && self.cfg.graceful_shutdown;
+        tokio::spawn(async move { me.destroy(&vm, graceful).await })
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .map_err(|e| ApiError::internal(format!("{e:#}")))
     }
 
     /// Stop the VM and remove everything belonging to it.
-    async fn destroy(&self, vm: &Arc<Vm>, force: bool) -> anyhow::Result<bool> {
+    async fn destroy(&self, vm: &Arc<Vm>, graceful: bool) -> anyhow::Result<bool> {
         let _op = vm.op.lock().await;
         vm.stopping.store(true, Ordering::SeqCst);
-        self.stop_instance(vm, !force).await;
+        self.stop_instance(vm, graceful).await;
         let rec = self.record(&vm.hostname).ok();
         let net = rec.as_ref().and_then(|r| {
             self.cfg
@@ -674,7 +704,9 @@ impl Manager {
         Ok(disk_removed)
     }
 
-    /// Stop the VMM, gracefully if asked. Leaves the record alone.
+    /// Stop the VMM, gracefully if asked: the guest is asked to shut down and
+    /// gets `shutdown_timeout` before the VMM is killed. Leaves the record
+    /// alone.
     async fn stop_instance(&self, vm: &Arc<Vm>, graceful: bool) {
         let Some(inst) = vm.instance.write().await.take() else {
             return;
@@ -682,17 +714,12 @@ impl Manager {
         if vm.is_paused() {
             let _ = inst.resume().await;
         }
-        if graceful && self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
-            if tokio::time::timeout(STOP_TIMEOUT, inst.wait_exit())
-                .await
-                .is_ok()
-            {
+        if graceful && inst.request_stop().await.is_ok() {
+            let limit = self.cfg.shutdown_timeout();
+            if tokio::time::timeout(limit, inst.wait_exit()).await.is_ok() {
                 return;
             }
-            tracing::warn!(
-                "{}: did not stop within {STOP_TIMEOUT:?}; killing",
-                vm.hostname
-            );
+            tracing::warn!("{}: did not stop within {limit:?}; killing", vm.hostname);
         }
         inst.kill().await;
     }
@@ -712,7 +739,7 @@ impl Manager {
         let vm = self.vm(host).await?;
         let rec = self.record(host)?;
         if !rec.persistent {
-            self.destroy(&vm, force)
+            self.destroy(&vm, !force)
                 .await
                 .map_err(|e| ApiError::internal(format!("{e:#}")))?;
             return Ok(());
@@ -877,7 +904,7 @@ impl Manager {
             tags: rec.tags.clone(),
             status: Some(self.status(&rec.hostname).await),
             persistent: rec.persistent,
-            fork_finalisation_pending: false,
+            fork_finalisation_pending: rec.finalisation_pending,
         }
     }
 
@@ -945,11 +972,14 @@ impl Manager {
         } else {
             req.mode.as_str()
         };
-        if mode != "disk" {
-            return Err(ApiError::new(
-                StatusCode::NOT_IMPLEMENTED,
-                format!("{mode} commits are not supported yet"),
-            ));
+        match mode {
+            "disk" => {}
+            "memory" => return self.commit_memory(host, req).await,
+            _ => {
+                return Err(ApiError::bad_request(format!(
+                    "invalid commit mode {mode:?}"
+                )));
+            }
         }
         let vm = self.vm(host).await?;
         let rec = self.record(host)?;
@@ -962,35 +992,229 @@ impl Manager {
             .commit_disk(host, &id)
             .await
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-        let commit = CommitRecord {
-            commit_id: id.clone(),
-            source_hostname: host.into(),
-            source_host_group: rec.group.clone(),
-            created_at: Utc::now(),
-            mode: mode.into(),
-            tags: req.tags,
-            labels: req.labels,
-            cache_key: req.cache_key.trim().to_string(),
-            cpus: rec.cpus,
-            ram_bytes: rec.ram_bytes,
-            secrets: rec.secrets.clone(),
-            tags_of_source: rec.tags.clone(),
-            network: rec.network.clone(),
-            image: rec.image.clone(),
-            memory: None,
-            deleted: false,
-        };
+        let commit = commit_record(&id, &rec, "disk", req, None);
+        self.record_commit(host, &commit)?;
+        Ok(commit)
+    }
+
+    /// Store a new commit; the source VM's disk now sits on top of it.
+    fn record_commit(&self, host: &str, commit: &CommitRecord) -> ApiResult<()> {
+        let id = &commit.commit_id;
         self.store
             .update(|s| {
                 s.commits.insert(id.clone(), commit.clone());
-                // The source VM's disk now sits on top of the commit.
                 if let Some(n) = s.nodes.get_mut(host) {
                     n.parent_commit_id = n.commit_id.clone();
                     n.commit_id = id.clone();
                 }
             })
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        Ok(())
+    }
+
+    fn commit_dir(&self, id: &str) -> std::path::PathBuf {
+        self.paths.state_dir.join("commits").join(id)
+    }
+
+    /// `mode: memory`: capture a running VM's memory, device state and disk at
+    /// one instant (the VM is paused throughout), then resume it.
+    async fn commit_memory(
+        &self,
+        host: &str,
+        req: dicer_types::commit::CommitRequest,
+    ) -> ApiResult<CommitRecord> {
+        if !self.runtime.supports_snapshots() {
+            return Err(ApiError::new(
+                StatusCode::NOT_IMPLEMENTED,
+                format!(
+                    "memory commits are not supported by the {} runtime",
+                    self.runtime.name()
+                ),
+            ));
+        }
+        let vm = self.vm(host).await?;
+        let rec = self.record(host)?;
+        let _op = vm.op.lock().await;
+        let Some(inst) = vm.instance().await else {
+            return Err(ApiError::conflict(
+                "memory commits need a running source VM",
+            ));
+        };
+        if !rec.persistent {
+            return Err(ApiError::conflict(
+                "memory commits need a persistent source VM",
+            ));
+        }
+        if rec.offline {
+            return Err(ApiError::bad_request(
+                "memory commits need a VM with networking (network mode none is not supported)",
+            ));
+        }
+        if rec.finalisation_pending {
+            return Err(ApiError::conflict(format!(
+                "VM {host} is a memory fork that has not been finalised yet"
+            )));
+        }
+        if vm.is_paused() {
+            return Err(ApiError::conflict(format!("VM {host} is paused")));
+        }
+        self.check_fork_agent(inst.as_ref()).await?;
+
+        let id = new_commit_id(host);
+        let dir = self.commit_dir(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
+        let snap = SuspendRecord {
+            snapshot: dir.join("vm.snap"),
+            memory: dir.join("vm.mem"),
+        };
+        let started = std::time::Instant::now();
+        inst.pause()
+            .await
+            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        vm.paused.store(true, Ordering::SeqCst);
+        if let Err(LiveCommitError { committed, error }) = self
+            .runtime
+            .commit_live_disk(host, &id, inst.as_ref())
+            .await
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            if committed {
+                // The VM's open disk is now the commit: it must not run on.
+                tracing::error!(
+                    "{host}: memory commit {id} failed after the disk commit: {error:#}"
+                );
+                let mut c = commit_record(&id, &rec, "memory", req, None);
+                c.deleted = true;
+                let _ = self.record_commit(host, &c);
+                return Err(ApiError::internal(format!(
+                    "commit {id}: {error:#}; VM {host} was left paused"
+                )));
+            }
+            let _ = inst.resume().await;
+            vm.paused.store(false, Ordering::SeqCst);
+            return Err(ApiError::internal(format!("commit disk: {error:#}")));
+        }
+        let snapshot = inst.snapshot(&snap.snapshot, &snap.memory).await;
+        let resumed = inst.resume().await;
+        if resumed.is_ok() {
+            vm.paused.store(false, Ordering::SeqCst);
+        }
+        tracing::info!(
+            "{host}: memory commit {id} took {:?} (paused)",
+            started.elapsed()
+        );
+        let mut commit = commit_record(&id, &rec, "memory", req, Some(snap));
+        if let Err(e) = snapshot {
+            // The source already runs on top of the committed disk: keep the
+            // commit, hidden, until nothing uses it.
+            let _ = std::fs::remove_dir_all(&dir);
+            commit.memory = None;
+            commit.deleted = true;
+            let _ = self.record_commit(host, &commit);
+            return Err(ApiError::internal(format!("snapshot: {e:#}")));
+        }
+        self.record_commit(host, &commit)?;
+        if let Err(e) = resumed {
+            return Err(ApiError::internal(format!(
+                "commit {id} created, but resuming {host} failed: {e:#}"
+            )));
+        }
         Ok(commit)
+    }
+
+    /// The guest agent answers and knows `POST /v1/finalise`.
+    async fn check_fork_agent(&self, inst: &dyn Instance) -> ApiResult<()> {
+        agent::get_json::<AgentHealth>(inst, "/v1/health")
+            .await
+            .map_err(|e| ApiError::conflict(format!("guest agent is not ready: {e:#}")))?;
+        let req = axum::http::Request::get(FINALISE_PATH)
+            .header(axum::http::header::HOST, "agent")
+            .body(axum::body::Body::empty())
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let status = agent::send(inst, req)
+            .await
+            .map_err(|e| ApiError::conflict(format!("guest agent is not ready: {e:#}")))?
+            .status();
+        // The route exists for POST only.
+        if status != StatusCode::METHOD_NOT_ALLOWED {
+            return Err(ApiError::conflict(
+                "the guest agent does not support memory forks; update the image",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Give a memory fork its own identity, then lift its network quarantine.
+    /// Waits for the agent first. The caller bounds the time and deletes the
+    /// VM on failure.
+    pub async fn finalise_fork(&self, host: &str) -> ApiResult<()> {
+        let inst = loop {
+            let vm = self.vm(host).await?;
+            match vm.instance().await {
+                Some(inst) => {
+                    if agent::get_json::<AgentHealth>(inst.as_ref(), "/v1/health")
+                        .await
+                        .is_ok()
+                    {
+                        break inst;
+                    }
+                }
+                None => {
+                    return Err(ApiError::new(
+                        StatusCode::BAD_GATEWAY,
+                        format!("VM {host} stopped before finalisation"),
+                    ));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let rec = self.record(host)?;
+        let boot = Boot(self.me.clone());
+        let cfg = boot
+            .boot_config(host)
+            .await
+            .ok_or_else(|| not_found(host))?;
+        let req = FinaliseRequest {
+            boot: cfg,
+            mac: dicer_net::mac_to_string(&dicer_net::mac_for(&rec.group, host)),
+            unix_nanos: Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+            entropy: B64.encode(rand::random::<[u8; 64]>()),
+            secrets: boot.secrets(host).await,
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| ApiError::internal(e.to_string()))?;
+        let http = axum::http::Request::post(FINALISE_PATH)
+            .header(axum::http::header::HOST, "agent")
+            .header(axum::http::header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(body))
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let bad_gateway = |m: String| ApiError::new(StatusCode::BAD_GATEWAY, m);
+        let resp = agent::send(inst.as_ref(), http)
+            .await
+            .map_err(|e| bad_gateway(format!("finalise {host}: {e:#}")))?;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .map_err(|e| bad_gateway(format!("finalise {host}: {e}")))?;
+        if !status.is_success() {
+            return Err(bad_gateway(format!(
+                "finalise {host}: {status}: {}",
+                String::from_utf8_lossy(&bytes).trim()
+            )));
+        }
+        let done: FinaliseResponse = serde_json::from_slice(&bytes).unwrap_or_default();
+        self.runtime
+            .set_quarantine(host, false)
+            .await
+            .map_err(|e| ApiError::internal(format!("lift quarantine of {host}: {e:#}")))?;
+        self.store
+            .update(|s| {
+                if let Some(n) = s.nodes.get_mut(host) {
+                    n.finalisation_pending = false;
+                }
+            })
+            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        tracing::info!("{host}: memory fork finalised ({})", done.steps.join(", "));
+        Ok(())
     }
 
     /// Delete a commit. If a VM disk still builds on it, it is hidden and
@@ -1015,6 +1239,14 @@ impl Manager {
 
     /// Remove deleted commits that no VM (or other commit) depends on.
     pub async fn gc_commits(&self) {
+        // A commit taken from a VM that already sat on another commit is a
+        // child of it in the snapshotter; removing the child frees the parent,
+        // so go round again while anything was removed.
+        while self.gc_commits_once().await {}
+    }
+
+    async fn gc_commits_once(&self) -> bool {
+        let mut removed = false;
         let candidates: Vec<String> = self.store.read(|s| {
             s.commits
                 .values()
@@ -1030,11 +1262,41 @@ impl Manager {
         for id in candidates {
             match self.runtime.remove_commit(&id).await {
                 Ok(()) => {
+                    let _ = std::fs::remove_dir_all(self.commit_dir(&id));
                     let _ = self.store.update(|s| s.commits.remove(&id));
+                    removed = true;
                 }
                 Err(e) => tracing::debug!("commit {id}: not removed yet: {e:#}"),
             }
         }
+        removed
+    }
+}
+
+fn commit_record(
+    id: &str,
+    rec: &NodeRecord,
+    mode: &str,
+    req: dicer_types::commit::CommitRequest,
+    memory: Option<SuspendRecord>,
+) -> CommitRecord {
+    CommitRecord {
+        commit_id: id.into(),
+        source_hostname: rec.hostname.clone(),
+        source_host_group: rec.group.clone(),
+        created_at: Utc::now(),
+        mode: mode.into(),
+        tags: req.tags,
+        labels: req.labels,
+        cache_key: req.cache_key.trim().to_string(),
+        cpus: rec.cpus,
+        ram_bytes: rec.ram_bytes,
+        secrets: rec.secrets.clone(),
+        tags_of_source: rec.tags.clone(),
+        network: rec.network.clone(),
+        image: rec.image.clone(),
+        memory,
+        deleted: false,
     }
 }
 
@@ -1066,7 +1328,7 @@ impl BootProvider for Boot {
         let net = m.network_for(g, rec.network.as_ref()).ok();
         let gateway = match (&net, rec.ip.parse::<Ipv4Net>()) {
             (Some(n), Ok(ip)) => match n.mode {
-                dicer_net::Mode::Bridge => {
+                dicer_net::Mode::Bridge | dicer_net::Mode::Macvtap => {
                     n.gateway.map(|g| g.addr().to_string()).unwrap_or_default()
                 }
                 dicer_net::Mode::Isolated => {
@@ -1085,6 +1347,13 @@ impl BootProvider for Boot {
             userdata: rec.userdata.clone(),
             ssh_keys: rec.ssh_keys.clone(),
             fixups: rec.fixups.clone(),
+            ca_certs: m
+                .ca_certs
+                .lock()
+                .unwrap()
+                .get(&rec.group)
+                .cloned()
+                .unwrap_or_default(),
         })
     }
 

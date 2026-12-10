@@ -119,7 +119,8 @@ The response may also carry `persistent`.
 {"message":"Node deleted","disk_removed":"true"}
 ```
 `disk_removed` is a **string**. On failure, put the reason in `"error"`. `force=true`
-skips the graceful guest shutdown.
+skips the graceful guest shutdown. Without it the guest gets up to the config's
+`shutdown_timeout` (default 1m) to stop, unless `graceful_shutdown` is false.
 
 ### `POST /vm/{h}/relaunch` → 200 `CreateNodeResponse`
 Starts a stopped persistent VM again.
@@ -175,6 +176,8 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
   `{"action"?: "shutdown"|"reboot"}` (`{}` by default) with no query.
   - The default action must leave a persistent VM `Stopped` and relaunchable.
   - A non-persistent VM is removed when it stops.
+  - The guest gets up to the config's `shutdown_timeout` (default 1m) before
+    the VMM is killed; `force=true` kills it straight away.
 - `POST /vm/{h}/pause` and `/resume`.
 - `POST /vm/{h}/suspend` takes a Firecracker snapshot to disk and stops the VMM. Persistent VMs only.
 - `POST /vm/{h}/restore[?wait=agent&timeout=<dur>]`. With `wait=agent`, it returns
@@ -187,8 +190,14 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
 - `POST /vm/{h}/commit`
   - Optional body `{mode? ""|"disk"|"memory", tags?, labels? {}, cache_key?}`.
   - Disk mode needs a **stopped persistent** VM; otherwise 409 `source VM must be stopped`.
+  - Memory mode ("hot fork") needs a **running persistent** VM with a NIC and a
+    guest agent that has `POST /v1/finalise` (409 otherwise; 400 for
+    `network: none`; 501 on runtimes without snapshots). The VM is paused while
+    its disk is committed and its memory and device state are snapshotted, then
+    resumed.
   - Response 200:
-    `{hostname, commit_id, status:"committed", parent_status?, mode, tags?, labels?, cache_key?}`.
+    `{hostname, commit_id, status:"committed", parent_status, mode, tags?, labels?, cache_key?}`;
+    `parent_status` is `stopped` (disk) or `running` (memory).
   - Commit IDs look like `cmt-<host>-<16 hex>`.
 - `GET /vm/commits?tag=a&tag=b&cache_key=&source=&mode=` → 200
   `[]{commit_id, source_hostname, source_host_group, created_at, mode, tags?, labels?, cache_key?}`.
@@ -198,9 +207,19 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
     `network {mode, allow, drop}`, `tags []`, `tag_mode "append"|"replace"`,
     `secrets []`, `persistent bool`, `fixups [] ⊆ {hostname, machine-id, ssh-host-keys}`,
     `vcpu int`, `ram_bytes int64`.
-  - An empty list means "clear" (for `fixups`, "disable").
+  - An empty list means "clear" (for `fixups`, "disable"); `fixups` also
+    accepts `["all"]` and `["none"]`. `persistent` defaults to true.
+  - Memory commits: the child resumes the captured RAM. `vcpu`/`ram_bytes`
+    other than the source's, `network.mode: "none"` and anything short of all
+    three fixups are 400. Until the agent has applied the child's identity
+    (hostname, address and MAC on eth0, machine-id, SSH host keys, clock,
+    entropy, secrets) the node shows `fork_finalisation_pending: true` and its
+    TAP is down (network quarantine). `wait=agent` returns after
+    finalisation; `wait=none` returns at once. A failed finalisation deletes
+    the child (502 when waiting; 408 on timeout).
   - Response 200:
-    `{hostname, source_hostname, commit_id?, status:"forked", parent_status?, child_status?, mode, persistent}`.
+    `{hostname, source_hostname, commit_id?, status:"forked", parent_status:"unchanged", child_status, mode, persistent}`;
+    `child_status` is `starting` with `wait=none`, else `running`.
 
 ---
 
@@ -392,6 +411,14 @@ Returns 101. All messages are binary; text messages are ignored. Each frame is
 | 0x03 | SHUTDOWN | client → server | none |
 | 0x04 | HEARTBEAT | client → server (every 30 s) | none |
 | 0x05 | SESSION_CLOSE | server → client | none |
+
+DicerVM extension (`dicer vm exec --tty`): when the URL carries `cmd`, the
+PTY runs that command instead of a login shell. `args` and `env` may be
+repeated as in exec, `shell` names the interpreter (`<shell> -lc "<cmd
+args…>"`) and an empty or missing `shell` runs the program directly. Once the
+command has exited and its output has been sent, the server sends a frame of
+type 0x06 (EXIT) whose payload is the exit code as an i32 BE, then
+SESSION_CLOSE. The SDKs never send `cmd`, so they never see EXIT.
 
 ---
 

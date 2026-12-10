@@ -20,8 +20,12 @@ pub const MAX_TAP_PREFIX: usize = 14;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
-    /// `""` or `"bridge"` for bridge mode, `"isolated"` for isolated mode.
+    /// `""` or `"bridge"` for bridge mode, `"isolated"` for isolated mode,
+    /// `"macvtap"` for VMs directly on the parent interface's LAN.
     pub mode: String,
+    /// Macvtap mode: the host interface VMs attach to; empty means the
+    /// interface of the default route.
+    pub parent: String,
     pub bridge: String,
     pub tap_prefix: String,
     /// Gateway with prefix, e.g. `192.168.137.1/24`.
@@ -78,6 +82,22 @@ pub fn parse_cidrs(list: &[String]) -> Result<Vec<Ipv4Net>, ConfigError> {
     list.iter().map(|s| parse_cidr(s)).collect()
 }
 
+/// Number of addresses in the default macvtap pool.
+pub const MACVTAP_POOL_SIZE: u32 = 35;
+
+/// The default macvtap pool: the last [`MACVTAP_POOL_SIZE`] host addresses
+/// of the gateway's subnet (`.220`-`.254` of a /24), or the whole subnet
+/// when it is smaller.
+pub fn macvtap_default_range(gateway: Ipv4Net) -> (Ipv4Addr, Ipv4Addr) {
+    let net = gateway.trunc();
+    let first_host = u32::from(net.network()).saturating_add(1);
+    let last_host = u32::from(net.broadcast()).saturating_sub(1).max(first_host);
+    let start = last_host
+        .saturating_sub(MACVTAP_POOL_SIZE - 1)
+        .max(first_host);
+    (Ipv4Addr::from(start), Ipv4Addr::from(last_host))
+}
+
 impl NetworkSpec {
     /// Resolves a group's config block. `dns_servers` is the host group's
     /// `dns_servers` list; empty means the defaults (8.8.8.8, 1.1.1.1).
@@ -89,6 +109,7 @@ impl NetworkSpec {
         let mode = match cfg.mode.trim() {
             "" | "bridge" => Mode::Bridge,
             "isolated" => Mode::Isolated,
+            "macvtap" => Mode::Macvtap,
             other => return Err(err(format!("unknown mode {other:?}"))),
         };
         let or = |v: &str, d: &str| {
@@ -115,20 +136,45 @@ impl NetworkSpec {
                 "tap_prefix {tap_prefix:?} has invalid characters"
             )));
         }
-        let gateway =
-            match mode {
-                Mode::Bridge => {
-                    let g = or(&cfg.gateway, DEFAULT_GATEWAY);
-                    Some(g.parse::<Ipv4Net>().map_err(|_| {
+        let gateway = match mode {
+            Mode::Bridge => {
+                let g = or(&cfg.gateway, DEFAULT_GATEWAY);
+                Some(
+                    g.parse::<Ipv4Net>().map_err(|_| {
                         err(format!("bad gateway {g:?} (want e.g. 192.168.137.1/24)"))
-                    })?)
+                    })?,
+                )
+            }
+            Mode::Macvtap => {
+                let g = cfg.gateway.trim();
+                if g.is_empty() {
+                    return Err(err(
+                        "macvtap mode needs a gateway (e.g. 192.168.1.1/24): DHCP mode is not supported",
+                    ));
                 }
-                Mode::Isolated => None,
-            };
-        let range = match cfg.range.trim() {
+                Some(
+                    g.parse::<Ipv4Net>().map_err(|_| {
+                        err(format!("bad gateway {g:?} (want e.g. 192.168.1.1/24)"))
+                    })?,
+                )
+            }
+            Mode::Isolated => None,
+        };
+        let mut range = match cfg.range.trim() {
             "" => None,
             r => Some(parse_range(r)?),
         };
+        if mode == Mode::Macvtap
+            && range.is_none()
+            && cfg.addresses.is_empty()
+            && let Some(gw) = gateway
+        {
+            range = Some(macvtap_default_range(gw));
+        }
+        let parent = cfg.parent.trim().to_string();
+        if parent.len() > crate::IFNAMSIZ_MAX || parent.contains(['/', ' ', ':']) {
+            return Err(err(format!("invalid parent interface {parent:?}")));
+        }
         let addresses = cfg
             .addresses
             .iter()
@@ -149,6 +195,7 @@ impl NetworkSpec {
         Ok(NetworkSpec {
             group: group.to_string(),
             mode,
+            parent,
             bridge,
             tap_prefix,
             gateway,
@@ -234,10 +281,80 @@ mod tests {
     }
 
     #[test]
+    fn macvtap_config() {
+        let cfg = NetworkConfig {
+            mode: "macvtap".into(),
+            gateway: "192.168.1.1/24".into(),
+            ..Default::default()
+        };
+        let spec = NetworkSpec::from_config("lan", &cfg, &[]).unwrap();
+        assert_eq!(spec.mode, Mode::Macvtap);
+        assert_eq!(spec.parent, "");
+        assert_eq!(
+            spec.range,
+            Some((
+                "192.168.1.220".parse().unwrap(),
+                "192.168.1.254".parse().unwrap()
+            ))
+        );
+        assert_eq!(spec.subnet().unwrap(), "192.168.1.0/24".parse().unwrap());
+
+        let cfg = NetworkConfig {
+            mode: "macvtap".into(),
+            parent: "eth1".into(),
+            gateway: "10.0.0.1/16".into(),
+            range: "10.0.5.1-10.0.5.9".into(),
+            ..Default::default()
+        };
+        let spec = NetworkSpec::from_config("lan", &cfg, &[]).unwrap();
+        assert_eq!(spec.parent, "eth1");
+        assert_eq!(
+            spec.range,
+            Some(("10.0.5.1".parse().unwrap(), "10.0.5.9".parse().unwrap()))
+        );
+        // A static list leaves the range alone.
+        let cfg = NetworkConfig {
+            mode: "macvtap".into(),
+            gateway: "192.168.1.1/24".into(),
+            addresses: vec!["192.168.1.200".into()],
+            ..Default::default()
+        };
+        let spec = NetworkSpec::from_config("lan", &cfg, &[]).unwrap();
+        assert_eq!(spec.range, None);
+    }
+
+    #[test]
+    fn macvtap_default_ranges() {
+        let r = |g: &str| {
+            let (a, b) = macvtap_default_range(g.parse().unwrap());
+            (a.to_string(), b.to_string())
+        };
+        assert_eq!(
+            r("192.168.1.1/24"),
+            ("192.168.1.220".into(), "192.168.1.254".into())
+        );
+        assert_eq!(
+            r("10.0.0.1/16"),
+            ("10.0.255.220".into(), "10.0.255.254".into())
+        );
+        assert_eq!(r("10.0.0.1/27"), ("10.0.0.1".into(), "10.0.0.30".into()));
+    }
+
+    #[test]
     fn rejects_bad_values() {
         let bad = [
             NetworkConfig {
                 mode: "macvtap".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                mode: "macvtap".into(),
+                gateway: "192.168.1.1/24".into(),
+                parent: "way-too-long-interface".into(),
+                ..Default::default()
+            },
+            NetworkConfig {
+                mode: "vxlan".into(),
                 ..Default::default()
             },
             NetworkConfig {

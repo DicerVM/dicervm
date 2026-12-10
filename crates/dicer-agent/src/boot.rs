@@ -2,7 +2,7 @@
 //!
 //! At startup the agent fetches its [`BootConfig`] from the daemon (vsock CID 2,
 //! port [`BOOT_PORT`], HTTP/1.1) and applies it: hostname, DNS, fork fixups,
-//! SSH keys, secrets and userdata. Every step is idempotent and logged, and a
+//! SSH keys, CA certificates, secrets and userdata. Every step is idempotent and logged, and a
 //! failing step never stops the others.
 
 use crate::{
@@ -70,6 +70,8 @@ pub struct BootPaths {
     /// User whose `authorized_keys` get the SSH keys and who is exported to
     /// userdata as `TARGET_USER`; `None` means [`user::default_user`].
     pub user: Option<RunAs>,
+    /// Trust store locations for `ca_certs`.
+    pub ca: crate::ca::CaPaths,
 }
 
 impl Default for BootPaths {
@@ -80,6 +82,7 @@ impl Default for BootPaths {
             userdata_log: "/var/log/dicer-userdata.log".into(),
             set_kernel_hostname: true,
             user: None,
+            ca: crate::ca::CaPaths::default(),
         }
     }
 }
@@ -275,6 +278,15 @@ pub async fn run(boot: Arc<Boot>, state: AppState) {
             install_ssh_keys(&p.user(), &cfg.ssh_keys).map(|n| format!("{n} added")),
         );
     }
+    if !cfg.ca_certs.is_empty() {
+        let ca = p.ca.clone();
+        let certs = cfg.ca_certs.clone();
+        let r = tokio::task::spawn_blocking(move || ca.install(&certs))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+        step("ca certificates", r.map(|n| format!("{n} added")));
+    }
     match boot.sync_secrets().await {
         Ok(n) => tracing::info!("boot: secrets: {n} written"),
         Err(e) => tracing::warn!("boot: secrets failed: {e:#}"),
@@ -342,7 +354,7 @@ fn write_if_changed(path: &Path, data: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-fn apply_hostname(p: &BootPaths, hostname: &str) -> anyhow::Result<()> {
+pub(crate) fn apply_hostname(p: &BootPaths, hostname: &str) -> anyhow::Result<()> {
     if p.set_kernel_hostname {
         nix::unistd::sethostname(hostname).context("sethostname")?;
     }
@@ -381,7 +393,7 @@ pub fn hosts_with(hosts: &str, hostname: &str) -> String {
     out
 }
 
-fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
+pub(crate) fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
     let mut conf = String::from("# Written by dicer-agent\n");
     for s in servers {
         conf.push_str(&format!("nameserver {s}\n"));
@@ -390,12 +402,12 @@ fn apply_dns(etc: &Path, servers: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn regen_machine_id(etc: &Path) -> anyhow::Result<()> {
+pub(crate) fn regen_machine_id(etc: &Path) -> anyhow::Result<()> {
     let id = format!("{:032x}\n", rand::random::<u128>());
     write_atomic(&etc.join("machine-id"), id.as_bytes(), 0o444, None)
 }
 
-fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
+pub(crate) fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
     let ssh = etc.join("ssh");
     if let Ok(rd) = std::fs::read_dir(&ssh) {
         for e in rd.flatten() {
@@ -429,7 +441,7 @@ fn regen_ssh_host_keys(etc: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn find_program(name: &str) -> Option<PathBuf> {
+pub(crate) fn find_program(name: &str) -> Option<PathBuf> {
     crate::process::DEFAULT_PATH
         .split(':')
         .map(|d| Path::new(d).join(name))
@@ -565,12 +577,12 @@ pub fn apply_secrets(dir: &Path, secrets: &[SecretFile]) -> anyhow::Result<usize
 
 /// Marker recording that this userdata already ran on this VM; holds the exit
 /// code. Keyed by hostname too, so a fork with the same userdata runs it again.
-fn userdata_marker(state: &AppState, cfg: &BootConfig) -> PathBuf {
+pub(crate) fn userdata_marker(state: &AppState, cfg: &BootConfig) -> PathBuf {
     let hash = short_hash(&[&cfg.hostname, &cfg.userdata]);
     state.state_dir.join(format!("userdata-{hash}.done"))
 }
 
-fn short_hash(parts: &[&str]) -> String {
+pub(crate) fn short_hash(parts: &[&str]) -> String {
     let mut h = Sha256::new();
     for p in parts {
         h.update(p.as_bytes());

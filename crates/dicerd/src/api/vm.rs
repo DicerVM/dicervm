@@ -47,6 +47,7 @@ pub async fn describe(
         match spec.mode {
             dicer_net::Mode::Bridge => "bridge".into(),
             dicer_net::Mode::Isolated => "isolated".into(),
+            dicer_net::Mode::Macvtap => "macvtap".into(),
         }
     };
     let bg_execs = match (vm.is_paused(), vm.instance().await) {

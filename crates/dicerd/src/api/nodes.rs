@@ -100,6 +100,7 @@ pub async fn create(
             disk: DiskSource::Image(image),
             commit_id: String::new(),
             fixups: vec![],
+            memory: None,
         })
         .await?;
     api.mgr.wait_ready(&resp.hostname, wait, timeout).await?;

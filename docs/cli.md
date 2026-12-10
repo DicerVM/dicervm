@@ -38,6 +38,11 @@ Top level:
 - `dicer service generate [CONFIG]`: print or install a systemd unit.
 - `dicer image list|remove|wipe` and `dicer disk list|export`: host-side
   admin commands that talk to containerd directly (see "image and disk").
+- `dicer ca init --hostgroup G [--force]` and `dicer ca issue --hostgroup G
+  --host H [--out PREFIX] [--days N]`: create a host group's CA and issue
+  certificates from it. These work on the daemon's state directory
+  (`--state-dir`, default /var/lib/dicer) without contacting the daemon, so
+  they need root. See docs/running.md.
 
 `new`, `service`, `image`, `disk` and `vm route` work without a running
 daemon; `disk` asks the daemon about VM states when it can reach it.
@@ -65,9 +70,9 @@ daemon; `disk` asks the daemon about VM states when it can reach it.
 - `ready HOST [--agent | --userdata] [--timeout 5m] [--interval 100ms]`
 - `tag list HOST`, `tag add HOST --tag T...`, `tag remove HOST --tag T...`,
   `tag replace HOST [--tag T...]`, `tag name HOST NAME`
-- `exec HOST [--uid --gid --cwd --shell --env K=V --stdin] [--] CMD [ARGS...]`
+- `exec HOST [--uid --gid --cwd --shell --env K=V --stdin --tty] [--] CMD [ARGS...]`
 - `cp SRC DST [-r] [--mode binary|tar] [--uid --gid --permissions] [--exclude G]`
-- `shell HOST [--uid --gid --cwd --shell]`
+- `shell HOST [--uid --gid --cwd --shell --bootstrap CMD]`
 - `forward HOST -L SPEC...`
 - `bg exec|list|info|logs|kill|wait|remove`
 - `commit HOST [--tag T] [--label k=v] [--cache-key K] [--memory] [--json | --quiet]`
@@ -96,6 +101,13 @@ already has data or has been closed. An idle pipe is ignored. `--stdin` always
 attaches it and `--stdin=false` never does. Input is streamed while the
 command runs.
 
+`--tty` (`-t`) runs the command on a terminal in the guest, for programs that
+need one (editors, `top`, REPLs, `sudo` prompts). stdout and stderr arrive
+merged, the local terminal is put in raw mode while the command runs, window
+size changes are passed on, and Ctrl+] detaches. The exit code is still the
+command's. It goes over the shell WebSocket rather than the exec API, so it
+needs a DicerVM guest agent.
+
 ## cp
 
 One side is `HOST:path`, the other a local path. Placement follows `cp`: a
@@ -112,6 +124,10 @@ Opens a terminal in the VM over a WebSocket. The local terminal is put in raw
 mode, window size changes are sent to the guest, and Ctrl+] ends the session.
 When stdin is not a terminal, its contents are typed into the shell and an
 end-of-file (Ctrl+D) is sent after them.
+
+`--bootstrap CMD` types CMD and Enter into the shell as soon as it is open,
+for example `--bootstrap 'tmux attach -t demo'`. The shell stays open after
+the command, unless the command itself ends it (`--bootstrap 'htop; exit'`).
 
 ## forward
 
@@ -170,7 +186,7 @@ uses before it is printed. Flags:
   from instead of one derived from the group name. `--cidr` is rejected.
 - Macvtap mode: `mode: macvtap` is written, with `--parent IFACE`, `--cidr`
   (the LAN gateway, e.g. 192.168.1.1/24), `--range` and `--address` when
-  given. The daemon does not support macvtap yet, so a warning is printed.
+  given.
 - `--allow CIDR` and `--drop CIDR` (repeatable): egress rules. Ports are not
   supported.
 - `--tap-prefix P`: TAP device prefix (at most 14 characters).
@@ -253,8 +269,12 @@ what it needs when it starts.
 - `vm fork` sets the friendly name with a tag update after the fork, because
   the fork API drops `name=` tags.
 - `vm top` prints one table and exits.
-- `vm shell --bootstrap`, `vm exec --tty` and copy exclusion via
-  `.slicerignore` are not supported.
+- Copy exclusion via `.slicerignore` is not supported.
+- `vm exec --tty` runs over the shell WebSocket with DicerVM-only query
+  parameters, so it needs the DicerVM guest agent.
+- `ca init` and `ca issue` keep the CA in the daemon's state directory
+  (`<state-dir>/ca/<group>`) instead of `./.slicer/ca/<group>` under the
+  working directory.
 - Clients older than cp-v1 fall back to legacy copy modes in slicer; dicer
   always uses cp-v1, which the DicerVM agent supports.
 - `workspace`, `worktree`, `proxy`, the agent launchers (`claude`, `codex`,
