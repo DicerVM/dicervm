@@ -29,9 +29,15 @@ pub struct GenerateArgs {
     /// Working directory of the service (default: the current directory).
     #[arg(long)]
     pub working_directory: Option<PathBuf>,
-    /// Seconds systemd waits for the daemon to stop its VMs.
+    /// Seconds systemd waits for the daemon to stop its VMs. Keep it above
+    /// the config's `shutdown_timeout` (default 60s).
     #[arg(long, default_value_t = 120)]
     pub timeout_stop_sec: u32,
+    /// Suspend running persistent VMs to disk when the service stops and
+    /// restore them when it starts (passes `--suspend-on-shutdown` to
+    /// `dicer up`).
+    #[arg(long)]
+    pub suspend_on_shutdown: bool,
     /// With --install: replace an existing unit.
     #[arg(long)]
     pub force: bool,
@@ -137,6 +143,17 @@ pub fn render(u: &Unit) -> String {
     s
 }
 
+/// Arguments for `dicer up` after the config file.
+fn up_args(suspend_on_shutdown: bool, extra: &[String]) -> Vec<String> {
+    let flag = "--suspend-on-shutdown";
+    let mut args = vec![];
+    if suspend_on_shutdown && !extra.iter().any(|x| x == flag) {
+        args.push(flag.to_string());
+    }
+    args.extend(extra.iter().cloned());
+    args
+}
+
 fn check_name(name: &str) -> anyhow::Result<()> {
     if name.is_empty()
         || name.ends_with(".service")
@@ -176,8 +193,19 @@ pub fn run(cmd: &ServiceCmd) -> anyhow::Result<i32> {
     if !config.is_file() {
         bail!("config file {} does not exist", config.display());
     }
-    dicerd::config::Config::load(&config)
+    let cfg = dicerd::config::Config::load(&config)
         .with_context(|| format!("{} is not a valid config", config.display()))?;
+    // The daemon gives its VMs `shutdown_timeout` to stop or suspend, then
+    // tears down networking; systemd kills it at TimeoutStopSec.
+    let needed = cfg.shutdown_timeout().as_secs() + 10;
+    if u64::from(a.timeout_stop_sec) < needed {
+        tracing::warn!(
+            "--timeout-stop-sec {} is short for shutdown_timeout {:?}; systemd may kill VMs before they stop or suspend (use at least {needed})",
+            a.timeout_stop_sec,
+            cfg.shutdown_timeout()
+        );
+    }
+    let up_args = up_args(a.suspend_on_shutdown, &a.up_args);
     let working_directory = match &a.working_directory {
         Some(d) => absolute(d)?,
         None => std::env::current_dir()?,
@@ -200,7 +228,7 @@ pub fn run(cmd: &ServiceCmd) -> anyhow::Result<i32> {
         working_directory: &working_directory,
         timeout_stop_sec: a.timeout_stop_sec,
         thinpool,
-        up_args: &a.up_args,
+        up_args: &up_args,
     });
     if !a.install {
         print!("{unit}");
@@ -277,6 +305,22 @@ mod tests {
         assert!(u.contains("User=alex\n"));
         assert!(u.contains(
             "ExecStart=/usr/bin/sudo -E /usr/local/bin/dicer up /root/k3s/dicer.yaml --force --state-dir \"/var/lib/my dicer\"\n"
+        ));
+    }
+
+    #[test]
+    fn suspend_flag() {
+        let force = vec!["--force".to_string()];
+        assert_eq!(up_args(false, &force), force);
+        assert_eq!(
+            up_args(true, &force),
+            vec!["--suspend-on-shutdown", "--force"]
+        );
+        let both = vec!["--suspend-on-shutdown".to_string()];
+        assert_eq!(up_args(true, &both), both);
+        let u = unit(false, None, &up_args(true, &[]));
+        assert!(u.contains(
+            "ExecStart=/usr/local/bin/dicer up /root/k3s/dicer.yaml --suspend-on-shutdown\n"
         ));
     }
 

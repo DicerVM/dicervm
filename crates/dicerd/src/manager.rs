@@ -246,6 +246,8 @@ impl Manager {
                 if let Err(e) = self.destroy(&vm, false).await {
                     tracing::warn!("{}: cleanup failed: {e:#}", rec.hostname);
                 }
+            } else if rec.suspended_on_shutdown {
+                self.restore_from_shutdown(&vm, &rec).await;
             } else if !rec.stopped
                 && let Err(e) = self.boot(&vm, None).await
             {
@@ -358,22 +360,67 @@ impl Manager {
         }
     }
 
-    /// Stop every VM (daemon shutdown). Persistent VMs keep their disks.
+    /// Stop every VM (daemon shutdown), in parallel and within
+    /// `shutdown_timeout`. Persistent VMs keep their disks; with
+    /// `suspend_on_shutdown` they are snapshotted instead, and `start`
+    /// restores them. A failed suspend falls back to stopping the VM.
     pub async fn shutdown_all(&self) {
+        let limit = self.cfg.shutdown_timeout();
+        let deadline = tokio::time::Instant::now() + limit;
         let vms: Vec<_> = self.vms.read().await.values().cloned().collect();
         let futs = vms.into_iter().map(|vm| async move {
-            if let Some(inst) = vm.instance().await {
-                vm.stopping.store(true, Ordering::SeqCst);
-                if self.cfg.graceful_shutdown && inst.request_stop().await.is_ok() {
-                    let limit = self.cfg.shutdown_timeout();
-                    if tokio::time::timeout(limit, inst.wait_exit()).await.is_err() {
-                        tracing::warn!("{}: did not stop within {limit:?}; killing", vm.hostname);
+            let Some(inst) = vm.instance().await else {
+                return;
+            };
+            let host = &vm.hostname;
+            vm.stopping.store(true, Ordering::SeqCst);
+            if self.suspends_on_shutdown(host) {
+                let started = std::time::Instant::now();
+                match tokio::time::timeout_at(deadline, self.suspend_instance(&vm, &inst, true))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        tracing::info!("{host}: suspended in {:?}", started.elapsed());
+                        return;
+                    }
+                    Ok(Err(e)) => tracing::warn!("{host}: suspend failed; stopping: {e:#}"),
+                    Err(_) => {
+                        inst.kill().await;
+                        // The snapshot may have been recorded just before the deadline.
+                        if self.record(host).is_ok_and(|r| r.suspended_on_shutdown) {
+                            tracing::info!("{host}: suspended in {:?}", started.elapsed());
+                        } else {
+                            tracing::warn!(
+                                "{host}: suspend did not finish within {limit:?}; killed"
+                            );
+                            remove_snapshot(&self.suspend_paths(host));
+                        }
+                        return;
                     }
                 }
-                inst.kill().await;
             }
+            if vm.is_paused() {
+                let _ = inst.resume().await;
+            }
+            if self.cfg.graceful_shutdown
+                && inst.request_stop().await.is_ok()
+                && tokio::time::timeout_at(deadline, inst.wait_exit())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("{host}: did not stop within {limit:?}; killing");
+            }
+            inst.kill().await;
         });
         futures::future::join_all(futs).await;
+    }
+
+    /// Daemon shutdown suspends this VM rather than stopping it.
+    fn suspends_on_shutdown(&self, host: &str) -> bool {
+        self.runtime.supports_snapshots()
+            && self.record(host).is_ok_and(|r| {
+                r.persistent && !r.finalisation_pending && self.cfg.suspend_on_shutdown(&r.group)
+            })
     }
 
     // ------------------------------------------------------------ create
@@ -539,6 +586,8 @@ impl Manager {
                 parent_commit_id: String::new(),
                 stopped: false,
                 suspended: None,
+                suspended_on_shutdown: false,
+                paused_on_shutdown: false,
                 fixups: new.fixups.clone(),
                 finalisation_pending: new.memory.is_some(),
             };
@@ -805,8 +854,7 @@ impl Manager {
         if let Some(r) = &rec
             && let Some(s) = &r.suspended
         {
-            let _ = std::fs::remove_file(&s.snapshot);
-            let _ = std::fs::remove_file(&s.memory);
+            remove_snapshot(s);
         }
         self.store.update(|s| s.nodes.remove(&vm.hostname))?;
         self.vms.write().await.remove(&vm.hostname);
@@ -935,33 +983,74 @@ impl Manager {
             .instance()
             .await
             .ok_or_else(|| ApiError::conflict(format!("VM {host} is not running")))?;
+        self.suspend_instance(&vm, &inst, false)
+            .await
+            .map_err(|e| ApiError::internal(format!("{e:#}")))
+    }
+
+    /// Where a VM's suspend snapshot goes.
+    fn suspend_paths(&self, host: &str) -> SuspendRecord {
         let dir = self.paths.snapshots_dir().join(host);
-        std::fs::create_dir_all(&dir).map_err(|e| ApiError::internal(e.to_string()))?;
-        let snap = SuspendRecord {
+        SuspendRecord {
             snapshot: dir.join("vm.snap"),
             memory: dir.join("vm.mem"),
-        };
-        if !vm.is_paused() {
-            inst.pause()
-                .await
-                .map_err(|e| ApiError::internal(format!("{e:#}")))?;
         }
-        if let Err(e) = inst.snapshot(&snap.snapshot, &snap.memory).await {
-            let _ = inst.resume().await;
-            return Err(ApiError::internal(format!("{e:#}")));
+    }
+
+    /// Snapshot the VM to disk, record it as suspended and kill the VMM. On
+    /// error the VM keeps running (or stays paused, if it was).
+    async fn suspend_instance(
+        &self,
+        vm: &Arc<Vm>,
+        inst: &Arc<dyn Instance>,
+        on_shutdown: bool,
+    ) -> anyhow::Result<()> {
+        let host = &vm.hostname;
+        let snap = self.suspend_paths(host);
+        if let Some(dir) = snap.snapshot.parent() {
+            // The memory file holds everything in the guest's RAM.
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .and_then(|()| {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                })
+                .with_context(|| format!("create {}", dir.display()))?;
         }
-        vm.stopping.store(true, Ordering::SeqCst);
-        vm.instance.write().await.take();
-        inst.kill().await;
-        // Keep the TAP: the restored VM expects the same device.
-        self.store
-            .update(|s| {
+        let was_paused = vm.is_paused();
+        if !was_paused {
+            inst.pause().await?;
+        }
+        let saved = async {
+            inst.snapshot(&snap.snapshot, &snap.memory).await?;
+            self.store.update(|s| {
                 if let Some(n) = s.nodes.get_mut(host) {
                     n.stopped = true;
                     n.suspended = Some(snap.clone());
+                    n.suspended_on_shutdown = on_shutdown;
+                    n.paused_on_shutdown = on_shutdown && was_paused;
                 }
             })
-            .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        }
+        .await;
+        if let Err(e) = saved {
+            remove_snapshot(&snap);
+            if !was_paused {
+                let _ = inst.resume().await;
+            }
+            return Err(e);
+        }
+        vm.stopping.store(true, Ordering::SeqCst);
+        {
+            let mut cur = vm.instance.write().await;
+            if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, inst)) {
+                *cur = None;
+            }
+        }
+        inst.kill().await;
+        // Keep the TAP: the restored VM expects the same device.
         vm.paused.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -977,14 +1066,82 @@ impl Manager {
         self.boot(&vm, Some(snap.clone()))
             .await
             .map_err(|e| ApiError::internal(format!("{e:#}")))?;
-        let _ = std::fs::remove_file(&snap.snapshot);
-        let _ = std::fs::remove_file(&snap.memory);
+        remove_snapshot(&snap);
         let _ = self.store.update(|s| {
             if let Some(n) = s.nodes.get_mut(host) {
                 n.suspended = None;
+                n.suspended_on_shutdown = false;
+                n.paused_on_shutdown = false;
             }
         });
+        if let Some(inst) = vm.instance().await
+            && let Err(e) = sync_clock(inst.as_ref()).await
+        {
+            tracing::warn!("{host}: set guest clock: {e:#}");
+        }
         Ok(())
+    }
+
+    /// `start`: bring back a VM that daemon shutdown suspended. If the
+    /// snapshot does not restore, boot the VM from its disk.
+    async fn restore_from_shutdown(&self, vm: &Arc<Vm>, rec: &NodeRecord) {
+        let host = &rec.hostname;
+        let restored = match &rec.suspended {
+            Some(snap) => self.boot(vm, Some(snap.clone())).await,
+            None => Err(anyhow::anyhow!("no snapshot recorded")),
+        };
+        if let Some(snap) = &rec.suspended {
+            remove_snapshot(snap);
+        }
+        let _ = self.store.update(|s| {
+            if let Some(n) = s.nodes.get_mut(host) {
+                n.suspended = None;
+                n.suspended_on_shutdown = false;
+                n.paused_on_shutdown = false;
+            }
+        });
+        match restored {
+            Ok(()) => {
+                tracing::info!("{host}: restored");
+                let me = self.arc();
+                let vm = vm.clone();
+                let pause = rec.paused_on_shutdown;
+                tokio::spawn(async move { me.after_shutdown_restore(&vm, pause).await });
+            }
+            Err(e) => {
+                tracing::warn!("{host}: restore failed; booting from disk: {e:#}");
+                // Start from a clean interface and run directory.
+                let net = self
+                    .cfg
+                    .group(&rec.group)
+                    .and_then(|g| self.network_for(g, rec.network.as_ref()).ok());
+                if let Err(e) = self.runtime.release_network(host, net.as_ref()).await {
+                    tracing::warn!("{host}: release network: {e:#}");
+                }
+                if let Err(e) = self.boot(vm, None).await {
+                    tracing::error!("{host}: relaunch failed: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Set the clock of a VM restored at startup, and pause it again if it
+    /// was paused when it was suspended.
+    async fn after_shutdown_restore(&self, vm: &Arc<Vm>, pause: bool) {
+        let host = &vm.hostname;
+        let _op = vm.op.lock().await;
+        let Some(inst) = vm.instance().await else {
+            return;
+        };
+        if let Err(e) = sync_clock(inst.as_ref()).await {
+            tracing::warn!("{host}: set guest clock: {e:#}");
+        }
+        if pause {
+            match inst.pause().await {
+                Ok(()) => vm.paused.store(true, Ordering::SeqCst),
+                Err(e) => tracing::warn!("{host}: pause: {e:#}"),
+            }
+        }
     }
 
     // ------------------------------------------------------------ listing
@@ -1408,6 +1565,52 @@ fn commit_record(
         memory,
         deleted: false,
     }
+}
+
+/// Remove a suspend snapshot's files.
+fn remove_snapshot(s: &SuspendRecord) {
+    let _ = std::fs::remove_file(&s.snapshot);
+    let _ = std::fs::remove_file(&s.memory);
+    if let Some(dir) = s.snapshot.parent() {
+        let _ = std::fs::remove_dir(dir); // only if empty
+    }
+}
+
+/// Set the guest clock to the host's. It stood still while the VM was
+/// suspended. Waits briefly for the agent.
+async fn sync_clock(inst: &dyn Instance) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Err(e) = agent::get_json::<AgentHealth>(inst, "/v1/health").await {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(e.context("guest agent"));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let now = Utc::now();
+    let uri = format!(
+        "/v1/exec?cmd=date&args=-u&args=-s&args=%40{}.{:09}&buffered=true&uid=0",
+        now.timestamp(),
+        now.timestamp_subsec_nanos()
+    );
+    let req = axum::http::Request::post(uri)
+        .header(axum::http::header::HOST, "agent")
+        .body(axum::body::Body::empty())?;
+    let resp = agent::send(inst, req).await?;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await?;
+    if !status.is_success() {
+        anyhow::bail!("{status}: {}", String::from_utf8_lossy(&bytes).trim());
+    }
+    let r: dicer_types::exec::ExecResult = serde_json::from_slice(&bytes)?;
+    if r.exit_code != 0 {
+        let why = if r.error.is_empty() {
+            r.stderr
+        } else {
+            r.error
+        };
+        anyhow::bail!("date exited with {}: {}", r.exit_code, why.trim());
+    }
+    Ok(())
 }
 
 fn new_commit_id(host: &str) -> String {

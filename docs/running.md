@@ -125,6 +125,34 @@ registries the daemon writes `<state-dir>/registry-hosts/<host>/hosts.toml`
 For those pulls containerd's own registry config (`/etc/containerd/certs.d`)
 is not read.
 
+## Suspending VMs on shutdown
+
+With `suspend_on_shutdown: true` under `config:` (or `dicer up
+--suspend-on-shutdown`), daemon shutdown snapshots each running persistent
+VM to `<state-dir>/snapshots/<hostname>/` instead of stopping it, the same
+way `dicer vm suspend` does. Paused VMs are snapshotted too. The next
+`dicer up` restores them, so processes, memory and tmpfs contents survive a
+daemon restart or a host reboot. The guest clock is set to the host's after
+the restore. A host group can override the setting with its own
+`suspend_on_shutdown: true|false`.
+
+- Ephemeral VMs and unfinalised memory forks are stopped as before and
+  removed on the next start.
+- The VMs are suspended in parallel, within `shutdown_timeout`. A VM whose
+  snapshot fails is stopped the normal way; one still snapshotting when
+  `shutdown_timeout` runs out is killed. Either way it boots from its disk
+  on the next start.
+- If a snapshot does not restore, the VM boots from its disk instead.
+- A snapshot writes the VM's whole memory to disk, so the state directory
+  needs room for it, and `shutdown_timeout` must allow for writing it.
+- The systemd unit's `TimeoutStopSec` (`dicer service generate
+  --timeout-stop-sec`, default 120) must exceed `shutdown_timeout`.
+  `dicer service generate --suspend-on-shutdown` passes the flag to
+  `dicer up`.
+- Network interfaces are removed on shutdown and re-created on restore, so
+  a guest's open TCP connections to the outside (and to the egress proxy)
+  break and must reconnect.
+
 ## Trusted CAs in VMs
 
 A host group can make its VMs trust extra certificate authorities, for

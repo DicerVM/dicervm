@@ -93,6 +93,11 @@ enum Cmd {
         /// host groups' bridges, TAPs and nftables chains left by an unclean exit.
         #[arg(long)]
         force: bool,
+        /// Suspend running persistent VMs to disk when the daemon stops, and
+        /// restore them on the next start (sets the config's
+        /// `suspend_on_shutdown`; host groups can still opt out).
+        #[arg(long)]
+        suspend_on_shutdown: bool,
     },
     #[command(flatten)]
     Client(cli::Command),
@@ -120,12 +125,14 @@ fn main() -> anyhow::Result<()> {
         firecracker,
         containerd,
         force,
+        suspend_on_shutdown,
     } = cmd
     else {
         unreachable!()
     };
     tokio::runtime::Runtime::new()?.block_on(async move {
-        let cfg = Config::load(&config)?;
+        let mut cfg = Config::load(&config)?;
+        cfg.suspend_on_shutdown |= suspend_on_shutdown;
         let paths = Paths {
             state_dir,
             run_dir,

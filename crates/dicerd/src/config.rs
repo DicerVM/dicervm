@@ -45,6 +45,11 @@ pub struct Config {
     /// (`90s`, `2m`) or a number of seconds. Default 1m.
     #[serde(default)]
     pub shutdown_timeout: Option<DurationValue>,
+    /// On daemon shutdown, snapshot running persistent VMs to disk and
+    /// restore them on the next start (Slicer's `--suspend-on-shutdown`).
+    /// Host groups can override it.
+    #[serde(default)]
+    pub suspend_on_shutdown: bool,
     /// GitHub user whose public keys (`https://github.com/<user>.keys`)
     /// every VM gets, fetched when the VM is created.
     #[serde(default)]
@@ -204,6 +209,9 @@ pub struct HostGroupConfig {
     /// extension). `proxy: {}` or `proxy: true` uses the defaults.
     #[serde(default, deserialize_with = "proxy_setting")]
     pub proxy: Option<ProxyConfig>,
+    /// Overrides the top-level `suspend_on_shutdown` for this group.
+    #[serde(default)]
+    pub suspend_on_shutdown: Option<bool>,
     #[serde(flatten)]
     pub unknown: BTreeMap<String, serde_norway::Value>,
 }
@@ -539,6 +547,13 @@ impl Config {
         self.host_groups.iter().find(|g| g.name == name)
     }
 
+    /// Whether the group's VMs are suspended, not stopped, on daemon shutdown.
+    pub fn suspend_on_shutdown(&self, group: &str) -> bool {
+        self.group(group)
+            .and_then(|g| g.suspend_on_shutdown)
+            .unwrap_or(self.suspend_on_shutdown)
+    }
+
     pub fn image_for(&self, g: &HostGroupConfig) -> String {
         if g.image.is_empty() {
             self.image.clone()
@@ -823,5 +838,23 @@ config:
             Duration::from_secs(5)
         );
         assert!(t("config:\n  shutdown_timeout: soon\n").is_err());
+    }
+
+    #[test]
+    fn suspend_on_shutdown() {
+        let groups = "  host_groups:\n    - name: a\n    - name: b\n      suspend_on_shutdown: false\n    - name: c\n      suspend_on_shutdown: true\n";
+        let cfg = Config::parse(&format!("config:\n{groups}")).unwrap();
+        assert!(!cfg.suspend_on_shutdown);
+        assert_eq!(
+            ["a", "b", "c"].map(|g| cfg.suspend_on_shutdown(g)),
+            [false, false, true]
+        );
+        let cfg =
+            Config::parse(&format!("config:\n  suspend_on_shutdown: true\n{groups}")).unwrap();
+        assert_eq!(
+            ["a", "b", "c"].map(|g| cfg.suspend_on_shutdown(g)),
+            [true, false, true]
+        );
+        assert!(cfg.unknown.is_empty());
     }
 }

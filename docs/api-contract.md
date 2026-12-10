@@ -184,6 +184,10 @@ Snapshot (camelCase!) { hostname, arch, timestamp, uptime, totalCpus, totalMemor
 - `POST /vm/{h}/suspend` takes a Firecracker snapshot to disk and stops the VMM. Persistent VMs only.
 - `POST /vm/{h}/restore[?wait=agent&timeout=<dur>]`. With `wait=agent`, it returns
   only once the agent is ready.
+  The guest clock is set to the host's through the agent after the restore.
+- With `suspend_on_shutdown`, daemon shutdown (`POST /daemon/shutdown`,
+  SIGTERM, SIGINT) suspends running persistent VMs the same way, and the
+  next start restores them (or boots them from disk if the snapshot fails).
 
 ---
 
